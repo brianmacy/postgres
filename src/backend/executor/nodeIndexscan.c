@@ -820,6 +820,8 @@ ExecEndIndexScan(IndexScanState *node)
 		 * which will have a new IndexOnlyScanState and zeroed stats.
 		 */
 		winstrument->nsearches += node->iss_Instrument->nsearches;
+		winstrument->npageprefetches += node->iss_Instrument->npageprefetches;
+		winstrument->npageprefetchreads += node->iss_Instrument->npageprefetchreads;
 		Assert(node->iss_Instrument->ntabletuplefetches == 0);
 
 		/* Collect IO stats for this process into shared instrumentation */

@@ -350,6 +350,11 @@ btbeginscan(Relation rel, int nkeys, int norderbys)
 	so->orderProcs = NULL;
 	so->arrayContext = NULL;
 
+	so->pfActive = false;
+	so->pfDistance = 0;
+	so->pfNextElem = 0;
+	so->pfLastLeaf = InvalidBlockNumber;
+
 	scan->opaque = so;
 	scan->xs_recheck = false;
 	scan->xs_itupdesc = RelationGetDescr(rel);
@@ -379,6 +384,14 @@ btrescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	so->oppositeDirCheck = false;
 	so->numberOfKeys = 0;		/* until _bt_preprocess_keys sets it */
 	so->numArrayKeys = 0;		/* ditto */
+
+	/*
+	 * Array elements will be preprocessed again, so forget which elements had
+	 * their leaf pages prefetched.  Keep pfActive and pfDistance, which
+	 * describe how well the index is cached, not the scan's position.
+	 */
+	so->pfNextElem = 0;
+	so->pfLastLeaf = InvalidBlockNumber;
 }
 
 /*
@@ -599,6 +612,8 @@ btposreset(IndexScanDesc scan, IndexScanBatch batch)
 	 * page's key space, the scan could miss matching tuples.
 	 */
 	_bt_start_array_keys(scan, batch->dir);
+	so->pfNextElem = 0;
+	so->pfLastLeaf = InvalidBlockNumber;
 	if (ScanDirectionIsForward(batch->dir))
 		btbatch->moreRight = true;
 	else

@@ -982,6 +982,12 @@ typedef struct BTScanOpaqueData
 	BTArrayKeyInfo *arrayKeys;	/* info about each equality-type array key */
 	FmgrInfo   *orderProcs;		/* ORDER procs for required equality keys */
 	MemoryContext arrayContext; /* scan-lifespan context for array data */
+
+	/* workspace for array key leaf page prefetching (see _bt_prefetch_array) */
+	bool		pfActive;		/* prefetching upcoming leaf pages? */
+	int			pfDistance;		/* lookahead distance, in array elements */
+	int			pfNextElem;		/* next array element to consider */
+	BlockNumber pfLastLeaf;		/* leaf page most recently prefetched */
 } BTScanOpaqueData;
 
 typedef BTScanOpaqueData *BTScanOpaque;
@@ -1190,10 +1196,23 @@ extern int	_bt_binsrch_array_skey(FmgrInfo *orderproc,
 								   int32 *set_elem_result);
 
 /*
+ * Possible values for debug_btree_array_prefetch
+ */
+typedef enum
+{
+	BT_ARRAY_PREFETCH_OFF,		/* never prefetch */
+	BT_ARRAY_PREFETCH_ON,		/* prefetch adaptively (default) */
+	BT_ARRAY_PREFETCH_ALWAYS,	/* prefetch at the maximum distance */
+} BTArrayPrefetchMode;
+
+extern PGDLLIMPORT int debug_btree_array_prefetch;
+
+/*
  * prototypes for functions in nbtsearch.c
  */
 extern BTStack _bt_search(Relation rel, Relation heaprel, BTScanInsert key,
-						  Buffer *bufP, int access, bool returnstack);
+						  Buffer *bufP, int access, bool returnstack,
+						  bool *leafread);
 extern OffsetNumber _bt_binsrch_insert(Relation rel, BTInsertState insertstate);
 extern int32 _bt_compare(Relation rel, BTScanInsert key, Page page, OffsetNumber offnum);
 extern IndexScanBatch _bt_first(IndexScanDesc scan, ScanDirection dir);

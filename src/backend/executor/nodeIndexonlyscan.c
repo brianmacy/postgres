@@ -249,6 +249,8 @@ ExecEndIndexOnlyScan(IndexOnlyScanState *node)
 		 * which will have a new IndexOnlyScanState and zeroed stats.
 		 */
 		winstrument->nsearches += node->ioss_Instrument->nsearches;
+		winstrument->npageprefetches += node->ioss_Instrument->npageprefetches;
+		winstrument->npageprefetchreads += node->ioss_Instrument->npageprefetchreads;
 		winstrument->ntabletuplefetches += node->ioss_Instrument->ntabletuplefetches;
 
 		/* Collect IO stats for this process into shared instrumentation */

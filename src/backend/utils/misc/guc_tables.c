@@ -32,6 +32,7 @@
 #include "access/commit_ts.h"
 #include "access/gin.h"
 #include "access/htup_details.h"
+#include "access/nbtree.h"
 #include "access/slru.h"
 #include "access/tableam_indexscan.h"
 #include "access/toast_compression.h"
@@ -410,6 +411,19 @@ static const struct config_enum_entry recovery_prefetch_options[] = {
 	{"no", RECOVERY_PREFETCH_OFF, true},
 	{"1", RECOVERY_PREFETCH_ON, true},
 	{"0", RECOVERY_PREFETCH_OFF, true},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry debug_btree_array_prefetch_options[] = {
+	{"off", BT_ARRAY_PREFETCH_OFF, false},
+	{"on", BT_ARRAY_PREFETCH_ON, false},
+	{"always", BT_ARRAY_PREFETCH_ALWAYS, false},
+	{"true", BT_ARRAY_PREFETCH_ON, true},
+	{"false", BT_ARRAY_PREFETCH_OFF, true},
+	{"yes", BT_ARRAY_PREFETCH_ON, true},
+	{"no", BT_ARRAY_PREFETCH_OFF, true},
+	{"1", BT_ARRAY_PREFETCH_ON, true},
+	{"0", BT_ARRAY_PREFETCH_OFF, true},
 	{NULL, 0, false}
 };
 

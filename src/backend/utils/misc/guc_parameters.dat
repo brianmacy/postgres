@@ -641,6 +641,15 @@
   boot_val => 'DEFAULT_ASSERT_ENABLED',
 },
 
+{ name => 'debug_btree_array_prefetch', type => 'enum', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Controls prefetching of B-tree leaf pages for upcoming array keys.',
+  long_desc => 'B-tree index scans with an = ANY array condition can read the leaf pages needed for upcoming array elements ahead of time. "on" does so adaptively, "always" does so at the maximum distance regardless of cache hits, which is useful for testing.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_btree_array_prefetch',
+  boot_val => 'BT_ARRAY_PREFETCH_ON',
+  options => 'debug_btree_array_prefetch_options',
+},
+
 { name => 'debug_copy_parse_plan_trees', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Set this to force all parse and plan trees to be passed through copyObject(), to facilitate catching errors and omissions in copyObject().',
   flags => 'GUC_NOT_IN_SAMPLE',

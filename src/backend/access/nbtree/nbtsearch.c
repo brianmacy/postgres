@@ -23,11 +23,14 @@
 #include "executor/instrument_node.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "storage/aio.h"
+#include "storage/bufmgr.h"
 #include "storage/predicate.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
+#include "utils/spccache.h"
 
 
 static inline void _bt_batchscan_unlock(IndexScanDesc scan, IndexScanBatch batch,
@@ -36,6 +39,11 @@ static Buffer _bt_moveright(Relation rel, Relation heaprel, BTScanInsert key,
 							Buffer buf, bool forupdate, BTStack stack,
 							int access);
 static OffsetNumber _bt_binsrch(Relation rel, BTScanInsert key, Buffer buf);
+static bool _bt_start_read_page(Relation rel, BlockNumber blkno, Buffer *buf);
+static Buffer _bt_getbuf_noting_read(Relation rel, BlockNumber blkno,
+									 int access, bool *readpage);
+static Buffer _bt_search_level(Relation rel, BTScanInsert key, uint32 level,
+							   bool *readstarted);
 static int	_bt_binsrch_posting(BTScanInsert key, Page page,
 								OffsetNumber offnum);
 static IndexScanBatch _bt_readfirstpage(IndexScanDesc scan, IndexScanBatch firstbatch,
@@ -46,6 +54,20 @@ static IndexScanBatch _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 static Buffer _bt_lock_and_validate_left(Relation rel, BlockNumber *blkno,
 										 BlockNumber lastcurrblkno);
 static IndexScanBatch _bt_endpoint(IndexScanDesc scan, ScanDirection dir);
+static int	_bt_prefetch_array_attr(IndexScanDesc scan, ScanDirection dir,
+									ScanKey *startKeys, int keysz);
+static void _bt_prefetch_array(IndexScanDesc scan, BTScanInsert inskey,
+							   int attr);
+
+/*
+ * Lookahead distance bounds for _bt_prefetch_array, in array elements.  The
+ * maximum is further limited by the tablespace's effective_io_concurrency.
+ */
+#define BTPF_INITIAL_DISTANCE	4
+#define BTPF_MAX_DISTANCE		64
+
+/* GUC */
+int			debug_btree_array_prefetch = BT_ARRAY_PREFETCH_ON;
 
 
 /*
@@ -93,10 +115,13 @@ _bt_batchscan_unlock(IndexScanDesc scan, IndexScanBatch batch, Buffer buf)
  *
  * heaprel must be provided by callers that pass access = BT_WRITE, since we
  * might need to allocate a new root page for caller -- see _bt_allocbuf.
+ *
+ * If leafread isn't NULL, *leafread is set to true when the leaf page wasn't
+ * in shared buffers, so that we had to wait for it to be read in.
  */
 BTStack
 _bt_search(Relation rel, Relation heaprel, BTScanInsert key, Buffer *bufP,
-		   int access, bool returnstack)
+		   int access, bool returnstack, bool *leafread)
 {
 	BTStack		stack_in = NULL;
 	int			page_access = BT_READ;
@@ -104,6 +129,9 @@ _bt_search(Relation rel, Relation heaprel, BTScanInsert key, Buffer *bufP,
 	/* heaprel must be set whenever _bt_allocbuf is reachable */
 	Assert(access == BT_READ || access == BT_WRITE);
 	Assert(access == BT_READ || heaprel != NULL);
+
+	if (leafread)
+		*leafread = false;
 
 	/* Get the root page to start with */
 	*bufP = _bt_getroot(rel, heaprel, access);
@@ -178,7 +206,13 @@ _bt_search(Relation rel, Relation heaprel, BTScanInsert key, Buffer *bufP,
 			page_access = BT_WRITE;
 
 		/* drop the read lock on the page, then acquire one on its child */
-		*bufP = _bt_relandgetbuf(rel, *bufP, child, page_access);
+		if (leafread && opaque->btpo_level == 1)
+		{
+			_bt_relbuf(rel, *bufP);
+			*bufP = _bt_getbuf_noting_read(rel, child, page_access, leafread);
+		}
+		else
+			*bufP = _bt_relandgetbuf(rel, *bufP, child, page_access);
 
 		/* okay, all set to move down a level */
 	}
@@ -203,6 +237,150 @@ _bt_search(Relation rel, Relation heaprel, BTScanInsert key, Buffer *bufP,
 	}
 
 	return stack_in;
+}
+
+static inline void
+_bt_init_read_operation(Relation rel, ReadBuffersOperation *operation)
+{
+	operation->rel = rel;
+	operation->smgr = RelationGetSmgr(rel);
+	operation->persistence = rel->rd_rel->relpersistence;
+	operation->forknum = MAIN_FORKNUM;
+	operation->strategy = NULL;
+}
+
+/*
+ *	_bt_getbuf_noting_read() -- Like _bt_getbuf, but also report whether
+ *	the page had to be read in.
+ *
+ * This is what ReadBuffer() does, except that StartReadBuffer() tells us
+ * whether the page was in shared buffers.
+ */
+static Buffer
+_bt_getbuf_noting_read(Relation rel, BlockNumber blkno, int access,
+					   bool *readpage)
+{
+	ReadBuffersOperation operation;
+	Buffer		buf;
+
+	_bt_init_read_operation(rel, &operation);
+	*readpage = StartReadBuffer(&operation, &buf, blkno, 0);
+	if (*readpage)
+		WaitReadBuffers(&operation);
+	_bt_lockbuf(rel, buf, access);
+	_bt_checkpage(rel, buf);
+
+	return buf;
+}
+
+/*
+ *	_bt_start_read_page() -- Pin a page if it's in shared buffers, or else
+ *	start reading it.
+ *
+ * Returns false if the page is valid in shared buffers, with *buf pinned (but
+ * not locked).  Otherwise starts an asynchronous read of the page (or finds
+ * one already in progress), abandons it so that we needn't wait for it, and
+ * returns true with *buf set to InvalidBuffer.  The AIO subsystem holds its
+ * own pin until the read completes, and a backend that reads the page later
+ * waits for the read or retries it, and reports any error.
+ *
+ * "Without waiting" is only true of the read itself.  Starting a read can
+ * mean writing out a dirty victim buffer, waiting for another backend's read
+ * of the same page to complete (if it has only just started it), or waiting for an IO handle when this
+ * backend has none left.  So this must not be called while holding a buffer
+ * lock.  Also note that the IO stays associated with our resource owner,
+ * which waits for it to complete when it's released.
+ */
+static bool
+_bt_start_read_page(Relation rel, BlockNumber blkno, Buffer *buf)
+{
+	ReadBuffersOperation operation;
+
+	/* With io_method=sync, StartReadBuffer() would only "start" the read */
+	Assert(io_method != IOMETHOD_SYNC);
+
+	_bt_init_read_operation(rel, &operation);
+	if (!StartReadBuffer(&operation, buf, blkno, 0))
+		return false;
+
+	/*
+	 * An IO can only be abandoned once it's been submitted.  In AIO batch
+	 * mode, it may just have been staged (our caller might run in a read
+	 * stream callback, for example), so submit it now.  This is cheap when
+	 * nothing is staged.
+	 */
+	pgaio_submit_staged();
+	AbandonReadBuffers(&operation);
+	ReleaseBuffer(*buf);
+	*buf = InvalidBuffer;
+	return true;
+}
+
+/*
+ *	_bt_search_level() -- Find the page at the given level whose key space
+ *	covers the insertion scan key, without waiting for IO below the root.
+ *
+ * This is _bt_search() with access = BT_READ that stops at 'level' instead of
+ * at the leaf level, and doesn't build a stack.  Returns the page's buffer,
+ * pinned and read-locked.  Returns InvalidBuffer if the index is empty, or if
+ * its (fast) root page is below 'level'.
+ *
+ * Pages below the root that aren't in shared buffers aren't waited for: we
+ * start reading the first such page on the way down (see
+ * _bt_start_read_page), set *readstarted, and return InvalidBuffer.  The root
+ * page (and the metapage) are read normally: they're on the path of every
+ * descent, including the one our caller is about to make.  Moving right past
+ * a concurrent page split also reads normally; that's rare.
+ */
+static Buffer
+_bt_search_level(Relation rel, BTScanInsert key, uint32 level,
+				 bool *readstarted)
+{
+	Buffer		buf;
+
+	Assert(level > 0);
+	*readstarted = false;
+
+	buf = _bt_getroot(rel, NULL, BT_READ);
+	if (!BufferIsValid(buf))
+		return InvalidBuffer;
+
+	for (;;)
+	{
+		Page		page;
+		BTPageOpaque opaque;
+		OffsetNumber offnum;
+		IndexTuple	itup;
+		BlockNumber child;
+
+		/* page may have split since we read its downlink; see _bt_search */
+		buf = _bt_moveright(rel, NULL, key, buf, false, NULL, BT_READ);
+		page = BufferGetPage(buf);
+		opaque = BTPageGetOpaque(page);
+		if (opaque->btpo_level <= level)
+		{
+			if (opaque->btpo_level == level)
+				return buf;
+
+			_bt_relbuf(rel, buf);
+			return InvalidBuffer;
+		}
+
+		offnum = _bt_binsrch(rel, key, buf);
+		itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, offnum));
+		Assert(BTreeTupleIsPivot(itup) || !key->heapkeyspace);
+		child = BTreeTupleGetDownLink(itup);
+
+		/* Like _bt_relandgetbuf, but don't wait for a read */
+		_bt_relbuf(rel, buf);
+		if (_bt_start_read_page(rel, child, &buf))
+		{
+			*readstarted = true;
+			return InvalidBuffer;
+		}
+		_bt_lockbuf(rel, buf, BT_READ);
+		_bt_checkpage(rel, buf);
+	}
 }
 
 /*
@@ -891,6 +1069,8 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 				lastcurrblkno;
 	IndexScanBatch firstbatch;
 	BTBatchData *btfirstbatch;
+	int			pfattr;
+	bool		leafread = false;
 
 	/*
 	 * Examine the scan keys and eliminate any redundant keys; also mark the
@@ -923,7 +1103,12 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 	 * scheduling the primitive index scan that is now underway)
 	 */
 	if (so->numArrayKeys && !so->needPrimScan)
+	{
 		_bt_start_array_keys(scan, dir);
+		/* no array element's leaf page has been prefetched yet */
+		so->pfNextElem = 0;
+		so->pfLastLeaf = InvalidBlockNumber;
+	}
 
 	if (blkno != InvalidBlockNumber)
 	{
@@ -1245,6 +1430,14 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 	 * initialized after initial-positioning scan keys are finalized.)
 	 */
 	Assert(keysz <= INDEX_MAX_KEYS);
+
+	/*
+	 * Check if we can prefetch for array keys.  Do this now, while keysz is
+	 * still the number of startKeys[] entries (a row compare can add more
+	 * insertion scan keys below).
+	 */
+	pfattr = _bt_prefetch_array_attr(scan, dir, startKeys, keysz);
+
 	for (int i = 0; i < keysz; i++)
 	{
 		ScanKey		bkey = startKeys[i];
@@ -1498,6 +1691,15 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 			return NULL;
 	}
 
+	/*
+	 * Start reading leaf pages needed by the primitive index scans for
+	 * upcoming array elements, if any (see _bt_prefetch_array)
+	 */
+	if (pfattr >= 0 &&
+		(so->pfActive ||
+		 debug_btree_array_prefetch == BT_ARRAY_PREFETCH_ALWAYS))
+		_bt_prefetch_array(scan, &inskey, pfattr);
+
 	/* Allocate space for first batch before locking anything */
 	firstbatch = batchscan_alloc(scan);
 	btfirstbatch = BTBatchGetData(scan, firstbatch);
@@ -1507,7 +1709,18 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 	 * position ourselves on the target leaf page.
 	 */
 	Assert(ScanDirectionIsBackward(dir) == inskey.backward);
-	_bt_search(rel, NULL, &inskey, &btfirstbatch->buf, BT_READ, false);
+	_bt_search(rel, NULL, &inskey, &btfirstbatch->buf, BT_READ, false,
+			   (pfattr >= 0 && !so->pfActive) ? &leafread : NULL);
+
+	/*
+	 * Start prefetching for upcoming array elements once a descent had to
+	 * read its leaf page
+	 */
+	if (leafread)
+	{
+		so->pfActive = true;
+		so->pfDistance = BTPF_INITIAL_DISTANCE;
+	}
 
 	if (unlikely(!BufferIsValid(btfirstbatch->buf)))
 	{
@@ -1530,7 +1743,8 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 		if (IsolationIsSerializable())
 		{
 			PredicateLockRelation(rel, scan->xs_snapshot);
-			_bt_search(rel, NULL, &inskey, &btfirstbatch->buf, BT_READ, false);
+			_bt_search(rel, NULL, &inskey, &btfirstbatch->buf, BT_READ, false,
+					   NULL);
 		}
 
 		if (!BufferIsValid(btfirstbatch->buf))
@@ -1565,6 +1779,217 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 	 * key and > all of its non-pivot tuples, offnum will be "maxoff + 1".
 	 */
 	return _bt_readfirstpage(scan, firstbatch, offnum, dir);
+}
+
+/*
+ *	_bt_prefetch_array_attr() -- Can _bt_first prefetch leaf pages for the
+ *	scan's upcoming array elements?
+ *
+ * Returns the offset of the array's key within the insertion scan key that
+ * _bt_first builds from startKeys[], or -1 when prefetching doesn't apply.
+ *
+ * We only handle the common case: a forward, non-parallel scan with a single
+ * ScalarArrayOp array (no skip arrays) on an attribute used to position the
+ * scan.  Each element of such an array that isn't found on the leaf page
+ * reached for an earlier element needs a new primitive index scan, whose
+ * descent ends with a synchronous read of a (likely uncached) leaf page.
+ */
+static int
+_bt_prefetch_array_attr(IndexScanDesc scan, ScanDirection dir,
+						ScanKey *startKeys, int keysz)
+{
+	Relation	rel = scan->indexRelation;
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BTArrayKeyInfo *array;
+	ScanKey		arraykey;
+
+	if (debug_btree_array_prefetch == BT_ARRAY_PREFETCH_OFF ||
+		so->numArrayKeys != 1 || so->skipScan ||
+		!ScanDirectionIsForward(dir) || scan->parallel_scan != NULL ||
+		io_method == IOMETHOD_SYNC || RelationUsesLocalBuffers(rel))
+		return -1;
+
+	/* Need at least one array element beyond the current one */
+	array = &so->arrayKeys[0];
+	Assert(array->num_elems > 0);
+	if (array->num_elems - array->cur_elem < 2)
+		return -1;
+
+	arraykey = &so->keyData[array->scan_key];
+	for (int i = 0; i < keysz; i++)
+	{
+		if (startKeys[i] != arraykey)
+			continue;
+
+		Assert(!(arraykey->sk_flags & (SK_ISNULL | SK_BT_SKIP)));
+
+		/* Prefetching is disabled for the index's tablespace */
+		if (get_tablespace_io_concurrency(rel->rd_rel->reltablespace) <= 0)
+			return -1;
+
+		/* Root page is a leaf page; there's nothing to prefetch */
+		if (_bt_getrootheight(rel) == 0)
+			return -1;
+
+		return i;
+	}
+
+	return -1;
+}
+
+/*
+ *	_bt_prefetch_array() -- Start reading the leaf pages that later primitive
+ *	index scans will need for the scan's upcoming array elements.
+ *
+ * Called by _bt_first just before it descends the tree for the current array
+ * element.  'attr' is the array key's offset in 'inskey' (as returned by
+ * _bt_prefetch_array_attr).  For each array element from the current one up
+ * to the lookahead distance, we temporarily store the element in 'inskey' and
+ * descend to level 1 to find the leaf page that a descent for the element
+ * would read.  Later elements are usually covered by the same level 1 page,
+ * so we use it for as many elements as we can while we hold its lock.
+ *
+ * Once all locks are released, we start an asynchronous read of each leaf
+ * page that isn't already in shared buffers.  We then abandon the read and
+ * drop our pin: the AIO subsystem holds its own pin until the read completes.
+ * When a later descent reaches the page, it finds it in shared buffers or
+ * waits for the read already in progress.
+ *
+ * We don't wait for reads of pages below the root.  If a page above the leaf
+ * level on an element's path isn't in shared buffers, we start reading that
+ * page instead and stop; a later call starts over with that element (so a
+ * page that can't be read is retried at most once per call, until the scan
+ * reaches the element itself).  This avoids reading a page synchronously
+ * that the scan might never need: it can end before it reaches the elements
+ * that we look at (with a LIMIT, say).  See _bt_start_read_page for the waits
+ * that remain.  The checks that a descent makes of each page it visits apply
+ * here too, so a corrupt page on an upcoming element's path is reported a
+ * little earlier than it would have been otherwise.
+ *
+ * This is purely advisory.  We never use the block numbers found here to
+ * navigate, and we hold no locks or pins on return, so a concurrent page
+ * split, page deletion or recycling of a page can only make us read a page
+ * that no descent needs.  (That's also why we needn't hold on to the level 1
+ * page between calls.)
+ *
+ * The lookahead distance adapts: it doubles whenever we started a read and
+ * shrinks by one when every page we tried was already in shared buffers.
+ * Prefetching stops when the distance falls below 2, and starts again after
+ * a later descent has to read its leaf page.
+ */
+static void
+_bt_prefetch_array(IndexScanDesc scan, BTScanInsert inskey, int attr)
+{
+	Relation	rel = scan->indexRelation;
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BTArrayKeyInfo *array = &so->arrayKeys[0];
+	ScanKey		skey = &inskey->scankeys[attr];
+	Datum		saveargument = skey->sk_argument;
+	int32		cmpval = inskey->nextkey ? 0 : 1;
+	BlockNumber blocks[BTPF_MAX_DISTANCE];
+	int			nblocks = 0;
+	int			npages = 0;
+	int			nreads = 0;
+	int			maxdistance;
+	int			elem;
+	int			endelem;
+
+	Assert(attr >= 0 && attr < inskey->keysz);
+	Assert(skey->sk_argument == array->elem_values[array->cur_elem]);
+
+	maxdistance = get_tablespace_io_concurrency(rel->rd_rel->reltablespace);
+	maxdistance = Max(Min(maxdistance, BTPF_MAX_DISTANCE), 2);
+	if (debug_btree_array_prefetch == BT_ARRAY_PREFETCH_ALWAYS)
+		so->pfDistance = maxdistance;
+	so->pfDistance = Max(Min(so->pfDistance, maxdistance), 2);
+
+	/* The current element's leaf page is part of the lookahead */
+	elem = Max(so->pfNextElem, array->cur_elem);
+	endelem = Min(array->num_elems, array->cur_elem + so->pfDistance);
+	if (elem >= endelem)
+		return;
+
+	while (elem < endelem)
+	{
+		Buffer		buf;
+		Page		page;
+		BTPageOpaque opaque;
+		bool		readstarted;
+
+		skey->sk_argument = array->elem_values[elem];
+		buf = _bt_search_level(rel, inskey, 1, &readstarted);
+		if (readstarted)
+		{
+			/*
+			 * We started reading an upper page on the element's path.  Don't
+			 * wait for it; try the element again in a later call.
+			 */
+			npages++;
+			nreads++;
+			break;
+		}
+		if (!BufferIsValid(buf))
+			break;				/* index became empty, or root became a leaf */
+
+		page = BufferGetPage(buf);
+		opaque = BTPageGetOpaque(page);
+		for (;;)
+		{
+			OffsetNumber offnum;
+			IndexTuple	itup;
+			BlockNumber leaf;
+
+			offnum = _bt_binsrch(rel, inskey, buf);
+			itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, offnum));
+			leaf = BTreeTupleGetDownLink(itup);
+			if (leaf != so->pfLastLeaf)
+			{
+				Assert(nblocks < lengthof(blocks));
+				blocks[nblocks++] = leaf;
+				so->pfLastLeaf = leaf;
+			}
+
+			if (++elem >= endelem)
+				break;
+
+			/*
+			 * Can we find the next element's leaf page using this level 1
+			 * page?  (Same test as the one _bt_moveright uses.)
+			 */
+			skey->sk_argument = array->elem_values[elem];
+			if (!P_RIGHTMOST(opaque) &&
+				_bt_compare(rel, inskey, page, P_HIKEY) >= cmpval)
+				break;
+		}
+		_bt_relbuf(rel, buf);
+	}
+	skey->sk_argument = saveargument;
+	so->pfNextElem = elem;
+
+	/* Start reads of the leaf pages, now that we hold no buffer locks */
+	for (int i = 0; i < nblocks; i++)
+	{
+		Buffer		buf;
+
+		npages++;
+		if (_bt_start_read_page(rel, blocks[i], &buf))
+			nreads++;
+		else
+			ReleaseBuffer(buf);
+	}
+
+	if (scan->instrument)
+	{
+		scan->instrument->npageprefetches += npages;
+		scan->instrument->npageprefetchreads += nreads;
+	}
+
+	/* Adjust the lookahead distance */
+	if (nreads > 0)
+		so->pfDistance = Min(so->pfDistance * 2, maxdistance);
+	else if (--so->pfDistance < 2 &&
+			 debug_btree_array_prefetch != BT_ARRAY_PREFETCH_ALWAYS)
+		so->pfActive = false;
 }
 
 /*

@@ -310,6 +310,9 @@ ROLLBACK;
       issued I/O requests (the total number of requests, the average request
       size, the number of I/O waits, and the average number of concurrent I/O
       requests). The request size is reported in blocks.
+      B-tree index scans with an array key also report how many index pages
+      they prefetched for upcoming array elements, and how many of those had
+      to be read.
       In text format, only non-zero values are printed.
       This parameter may only be used when <literal>ANALYZE</literal> is also
       enabled.  It defaults to <literal>FALSE</literal>.

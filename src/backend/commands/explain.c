@@ -3978,8 +3978,11 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 {
 	Plan	   *plan = planstate->plan;
 	SharedIndexScanInstrumentation *SharedInfo = NULL;
+	IndexScanInstrumentation *instrument = NULL;
 	uint64		nsearches = 0,
-				ntabletuplefetches = 0;
+				ntabletuplefetches = 0,
+				npageprefetches = 0,
+				npageprefetchreads = 0;
 
 	if (!es->analyze)
 		return;
@@ -3991,8 +3994,7 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 			{
 				IndexScanState *indexstate = ((IndexScanState *) planstate);
 
-				if (indexstate->iss_Instrument)
-					nsearches = indexstate->iss_Instrument->nsearches;
+				instrument = indexstate->iss_Instrument;
 				SharedInfo = indexstate->iss_SharedInfo;
 				break;
 			}
@@ -4000,11 +4002,7 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 			{
 				IndexOnlyScanState *indexstate = ((IndexOnlyScanState *) planstate);
 
-				if (indexstate->ioss_Instrument)
-				{
-					nsearches = indexstate->ioss_Instrument->nsearches;
-					ntabletuplefetches = indexstate->ioss_Instrument->ntabletuplefetches;
-				}
+				instrument = indexstate->ioss_Instrument;
 				SharedInfo = indexstate->ioss_SharedInfo;
 				break;
 			}
@@ -4012,13 +4010,19 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 			{
 				BitmapIndexScanState *indexstate = ((BitmapIndexScanState *) planstate);
 
-				if (indexstate->biss_Instrument)
-					nsearches = indexstate->biss_Instrument->nsearches;
+				instrument = indexstate->biss_Instrument;
 				SharedInfo = indexstate->biss_SharedInfo;
 				break;
 			}
 		default:
 			break;
+	}
+	if (instrument)
+	{
+		nsearches = instrument->nsearches;
+		ntabletuplefetches = instrument->ntabletuplefetches;
+		npageprefetches = instrument->npageprefetches;
+		npageprefetchreads = instrument->npageprefetchreads;
 	}
 
 	/* Next get the sum of the counters set within each and every process */
@@ -4030,6 +4034,8 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 
 			nsearches += winstrument->nsearches;
 			ntabletuplefetches += winstrument->ntabletuplefetches;
+			npageprefetches += winstrument->npageprefetches;
+			npageprefetchreads += winstrument->npageprefetchreads;
 		}
 	}
 
@@ -4037,6 +4043,18 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 		ExplainPropertyUInteger("Heap Fetches", NULL, ntabletuplefetches, es);
 
 	ExplainPropertyUInteger("Index Searches", NULL, nsearches, es);
+
+	/*
+	 * Index page prefetching for upcoming array keys (nbtree).  In text
+	 * format, only shown if there was any.
+	 */
+	if (es->io &&
+		(es->format != EXPLAIN_FORMAT_TEXT || npageprefetches > 0))
+	{
+		ExplainPropertyUInteger("Index Page Prefetches", NULL, npageprefetches, es);
+		ExplainPropertyUInteger("Index Page Prefetch Reads", NULL,
+								npageprefetchreads, es);
+	}
 }
 
 /*

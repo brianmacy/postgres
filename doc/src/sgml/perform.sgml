@@ -918,6 +918,18 @@ EXPLAIN ANALYZE SELECT * FROM tenk1 WHERE thousand IN (1, 2, 3, 4);
    </para>
 
    <para>
+    When a B-tree index scan with an array key like this one has to read
+    index pages, it can start reading the pages that the searches for the
+    next few array elements will need ahead of time (see
+    <xref linkend="guc-debug-btree-array-prefetch"/>).  With the
+    <literal>IO</literal> option, the node then also shows an
+    <quote>Index Page Prefetches</quote> line, the number of index
+    pages it prefetched, and an <quote>Index Page Prefetch Reads</quote>
+    line, the number of those that weren't already in shared buffers and so
+    had to be read.
+   </para>
+
+   <para>
     The <quote>Index Searches</quote> line is also useful with B-tree index
     scans that apply the <firstterm>skip scan</firstterm> optimization to
     more efficiently traverse through an index:

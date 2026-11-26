@@ -717,6 +717,53 @@ as we follow a toast pointer from a visible (live) tuple the corresponding
 toast rows will also be visible, so we do not need to recheck MVCC on
 them.
 
+Prefetching leaf pages for array keys
+-------------------------------------
+
+A scan with a "= ANY" array key (or an IN list) generally needs one
+primitive index scan per array element, each of which descends the tree
+from the root in _bt_first.  When the index is larger than shared buffers,
+each descent tends to have to read its leaf page, and the reads for
+successive elements happen one at a time: read, process, read, process.
+_bt_first therefore starts asynchronous reads of the leaf pages that the
+descents for the next few elements will need, just before it descends for
+the current element (see _bt_prefetch_array).
+
+To find those leaf pages, we descend to level 1 for each upcoming element
+with a temporary copy of the element in the insertion scan key, and read
+the downlinks that the element's descent would follow.  A level 1 page
+usually covers many elements, so we use it for as long as its high key
+allows while we hold its lock.  Then, holding no locks, we start a read of
+each leaf page that isn't already in shared buffers, abandon the read, and
+drop our pin.  The AIO subsystem holds a pin on the buffer until the read
+completes.  Below the root we don't wait for reads at all: if a page above
+the leaf level isn't in shared buffers, we start reading that page instead
+and stop, so that we never synchronously read a page that the scan might
+not get to (because of a LIMIT, say).  (Starting a read can still wait,
+for example for an IO handle, and the resource owner waits for abandoned
+reads to complete when it's released, just as with a read stream.)
+
+This is purely advisory, which is what keeps it simple.  We hold no pins
+or locks once we're done, so prefetching can't block VACUUM's cleanup lock
+or hold back page recycling, and the scan never navigates using the block
+numbers that we found.  A concurrent page split, page deletion or recycling
+of a page can only make us read a page that nothing needs.  Any error from
+an abandoned read is reported (by the read's completion) to the server log
+only; a backend that later needs the page tries to read it again and
+reports the error itself.  Prefetching counts toward the scan's buffer
+usage statistics like any other access, including for pages that the scan
+then doesn't use.
+
+The lookahead distance (in array elements) adapts.  Prefetching starts only
+after a descent had to read a page, doubles the distance (up to the
+tablespace's effective_io_concurrency, and no more than 64) whenever it
+starts a read, and shrinks it when it started none, eventually turning
+itself off.  Each started read uses one of the backend's IO handles until
+it completes; a backend that has none left waits for one, like any other
+reader.  It's only done for forward scans with a
+single array key (no skip arrays) that isn't a parallel scan, and not when
+io_method is "sync".  debug_btree_array_prefetch controls it.
+
 Other Things That Are Handy to Know
 -----------------------------------
 

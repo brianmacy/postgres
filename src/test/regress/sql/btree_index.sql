@@ -520,3 +520,120 @@ CREATE TABLE btree_part (id int4) PARTITION BY RANGE (id);
 CREATE INDEX btree_part_idx ON btree_part(id);
 ALTER INDEX btree_part_idx ALTER COLUMN id SET (n_distinct=100);
 DROP TABLE btree_part;
+
+--
+-- Test prefetching of leaf pages for upcoming array keys.  The data is cached,
+-- so the reads are not exercised here (see src/test/modules/test_aio), but the
+-- level 1 probe descents and the eligibility rules are.  Every query must
+-- return the same rows with and without prefetching.
+--
+CREATE TABLE btree_pf (a int4, b int4, c text);
+INSERT INTO btree_pf SELECT i, i % 5, 'c' || i FROM generate_series(1, 20000) i;
+CREATE INDEX btree_pf_a_idx ON btree_pf (a) WITH (fillfactor = 10);
+CREATE INDEX btree_pf_bac_idx ON btree_pf (b, a, c) WITH (fillfactor = 10);
+CREATE INDEX btree_pf_c_idx ON btree_pf (c) WITH (fillfactor = 10);
+VACUUM ANALYZE btree_pf;
+
+-- Run a query with prefetching off and with debug_btree_array_prefetch =
+-- always, and check that both return the same rows, and that the second one
+-- prefetched if expected to.  (io_method = sync never prefetches.)
+CREATE FUNCTION btree_pf_check(query text, expect_prefetch bool DEFAULT true,
+                               OUT same_rows bool, OUT prefetch_ok bool)
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan jsonb;
+  prefetched bool;
+BEGIN
+  PERFORM set_config('debug_btree_array_prefetch', 'off', true);
+  EXECUTE format('CREATE TEMP TABLE btree_pf_off AS SELECT row_number() OVER () AS n, q.* FROM (%s) q', query);
+  PERFORM set_config('debug_btree_array_prefetch', 'always', true);
+  EXECUTE format('CREATE TEMP TABLE btree_pf_on AS SELECT row_number() OVER () AS n, q.* FROM (%s) q', query);
+  EXECUTE format('EXPLAIN (ANALYZE, IO, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) %s', query) INTO plan;
+  SELECT NOT EXISTS (SELECT * FROM btree_pf_off EXCEPT ALL SELECT * FROM btree_pf_on) AND
+         NOT EXISTS (SELECT * FROM btree_pf_on EXCEPT ALL SELECT * FROM btree_pf_off)
+    INTO same_rows;
+  SELECT coalesce(sum(p::int8), 0) > 0
+    FROM jsonb_path_query(plan, 'strict $.**."Index Page Prefetches"') p
+    INTO prefetched;
+  prefetch_ok := prefetched =
+    (expect_prefetch AND current_setting('io_method') <> 'sync');
+  DROP TABLE btree_pf_off, btree_pf_on;
+END;
+$$;
+
+SET effective_io_concurrency = 16;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+-- index-only scan; keys spread over many leaf pages, plus duplicate and
+-- nonexistent keys
+SELECT * FROM btree_pf_check($$
+  SELECT a FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(-50, 20100, 97) i) || '{1, 1, 19998, 30000}')
+  ORDER BY a $$);
+-- index scan returning heap columns, with and without LIMIT
+SELECT * FROM btree_pf_check($$
+  SELECT a, b, c FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(1, 20000, 61) i)) ORDER BY a $$);
+SELECT * FROM btree_pf_check($$
+  SELECT a, c FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(1, 20000, 61) i)) ORDER BY a LIMIT 7 $$);
+-- backward scans don't prefetch
+EXPLAIN (COSTS OFF)
+  SELECT a, c FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(1, 20000, 61) i)) ORDER BY a DESC;
+SELECT * FROM btree_pf_check($$
+  SELECT a, c FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(1, 20000, 61) i)) ORDER BY a DESC $$,
+  false);
+-- array on the second column, with an equality on the first
+SELECT * FROM btree_pf_check($$
+  SELECT b, a FROM btree_pf
+  WHERE b = 3 AND a = ANY (ARRAY(SELECT i FROM generate_series(3, 20000, 45) i)) ORDER BY b, a $$);
+-- row compare on the columns after the array key's, which adds insertion
+-- scan keys
+EXPLAIN (COSTS OFF)
+  SELECT b, a, c FROM btree_pf
+  WHERE b = ANY ('{1, 2, 3}') AND (a, c) >= (9000, 'c9000') ORDER BY b, a, c;
+SELECT * FROM btree_pf_check($$
+  SELECT b, a, c FROM btree_pf
+  WHERE b = ANY ('{1, 2, 3}') AND (a, c) >= (9000, 'c9000') ORDER BY b, a, c $$);
+-- pass-by-reference keys
+SELECT * FROM btree_pf_check($$
+  SELECT c FROM btree_pf
+  WHERE c = ANY (ARRAY(SELECT 'c' || i FROM generate_series(1, 20000, 83) i)) ORDER BY c $$);
+-- rescans of a parameterized inner index scan
+SELECT * FROM btree_pf_check($$
+  SELECT v.x, p.a FROM (VALUES (1), (2), (3)) v(x),
+    LATERAL (SELECT a FROM btree_pf
+             WHERE a = ANY (ARRAY[v.x, v.x * 3001, v.x * 5003, v.x * 6007, 19999])) p
+  ORDER BY v.x, p.a $$);
+-- bitmap index scan
+RESET enable_bitmapscan;
+SET enable_indexscan = off;
+SELECT * FROM btree_pf_check($$
+  SELECT a, c FROM btree_pf
+  WHERE a = ANY (ARRAY(SELECT i FROM generate_series(1, 20000, 61) i)) ORDER BY a $$);
+RESET enable_indexscan;
+SET enable_bitmapscan = off;
+-- scrollable cursor: prefetching state must survive changes of direction
+BEGIN;
+SET LOCAL debug_btree_array_prefetch = always;
+DECLARE btree_pf_cur SCROLL CURSOR FOR
+  SELECT a FROM btree_pf WHERE a = ANY ('{5, 900, 1800, 2700, 9000, 15000, 19000}') ORDER BY a;
+FETCH 3 FROM btree_pf_cur;
+FETCH BACKWARD 2 FROM btree_pf_cur;
+FETCH ALL FROM btree_pf_cur;
+FETCH BACKWARD 4 FROM btree_pf_cur;
+COMMIT;
+-- an index whose root page is a leaf page doesn't prefetch
+CREATE TABLE btree_pf_small (a int4 PRIMARY KEY);
+INSERT INTO btree_pf_small SELECT generate_series(1, 100);
+VACUUM ANALYZE btree_pf_small;
+SELECT * FROM btree_pf_check($$
+  SELECT a FROM btree_pf_small WHERE a = ANY ('{1, 50, 99, 1000}') ORDER BY a $$,
+  false);
+RESET effective_io_concurrency;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+DROP TABLE btree_pf, btree_pf_small;
+DROP FUNCTION btree_pf_check(text, bool);

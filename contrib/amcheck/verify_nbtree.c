@@ -3014,7 +3014,7 @@ bt_rootdescend(BtreeCheckState *state, IndexTuple itup)
 	 */
 	Assert(state->readonly && state->rootdescend);
 	exists = false;
-	_bt_search(state->rel, NULL, key, &lbuf, BT_READ, false);
+	_bt_search(state->rel, NULL, key, &lbuf, BT_READ, false, NULL);
 
 	if (BufferIsValid(lbuf))
 	{

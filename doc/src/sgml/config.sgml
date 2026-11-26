@@ -12873,6 +12873,38 @@ dynamic_library_path = '/usr/local/lib/postgresql:$libdir'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-debug-btree-array-prefetch" xreflabel="debug_btree_array_prefetch">
+      <term><varname>debug_btree_array_prefetch</varname> (<type>enum</type>)
+      <indexterm>
+       <primary><varname>debug_btree_array_prefetch</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Controls I/O prefetching of B-tree index pages for upcoming elements
+        of an array key (such as <literal>col = ANY(...)</literal> or an
+        <literal>IN</literal> list) during index scans, index-only scans and
+        bitmap index scans.  Valid values are <literal>off</literal>,
+        <literal>on</literal> (the default) and <literal>always</literal>.
+       </para>
+       <para>
+        This parameter is a developer option.  With <literal>on</literal>,
+        a scan starts prefetching once one of its index searches has had to
+        read a leaf page, and stops again when the pages it would prefetch are
+        all found in shared buffers.  <literal>always</literal> prefetches
+        for every eligible index search, with the maximum lookahead, which
+        is useful for testing.  <literal>off</literal> disables it, which is
+        useful for isolating its effects.  Prefetching is only done for
+        forward scans with a single array key, of B-tree indexes on
+        permanent or unlogged relations, that aren't parallel scans, and
+        never when
+        <xref linkend="guc-io-method"/> is <literal>sync</literal> or
+        <xref linkend="guc-effective-io-concurrency"/> (or the corresponding
+        tablespace parameter) is <literal>0</literal>.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-debug-copy-parse-plan-trees" xreflabel="debug_copy_parse_plan_trees">
       <term><varname>debug_copy_parse_plan_trees</varname> (<type>boolean</type>)
       <indexterm>

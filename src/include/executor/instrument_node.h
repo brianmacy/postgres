@@ -109,6 +109,13 @@ typedef struct IndexScanInstrumentation
 	/* Table tuples fetched count (incremented during index-only scans) */
 	uint64		ntabletuplefetches;
 
+	/*
+	 * Index pages prefetched for upcoming array keys, and how many of those
+	 * weren't already in shared buffers (so had to be read)
+	 */
+	uint64		npageprefetches;
+	uint64		npageprefetchreads;
+
 	/* Table AM index scan I/O prefetching instrumentation */
 	IOStats		io;
 } IndexScanInstrumentation;
