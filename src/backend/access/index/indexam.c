@@ -23,6 +23,7 @@
  *		index_parallelrescan  - (re)start a parallel scan of an index
  *		index_beginscan_parallel - join parallel index scan
  *		index_getbitmap - get all tuples from a scan
+ *		index_prefetch_first - start reading pages a scan will need first
  *		index_bulk_delete	- bulk deletion of index tuples
  *		index_vacuum_cleanup	- post-deletion cleanup of an index
  *		index_can_return	- does index support index-only scans?
@@ -629,6 +630,32 @@ index_getbitmap(IndexScanDesc scan, TIDBitmap *bitmap)
 	pgstat_count_index_tuples(scan->indexRelation, ntids);
 
 	return ntids;
+}
+
+/* ----------------
+ *		index_prefetch_first - start reading pages a scan will need first
+ *
+ * Asks the index AM to start reading, without waiting, the pages that the
+ * scan's first index_getbitmap call (or first tuple fetch) will need.  This
+ * lets a caller that is about to run many short scans one after another,
+ * such as BitmapOr, have their reads in flight at the same time.
+ *
+ * Must be called after index_rescan and before the scan fetches anything.
+ * It is purely advisory: it changes no results, and the AM may do nothing.
+ * INDEX_PREFETCH_UNSUPPORTED means that the AM can't prefetch for scans
+ * whose keys have this form, whatever their values, so the caller needn't
+ * ask again for this scan.
+ * ----------------
+ */
+IndexPrefetchResult
+index_prefetch_first(IndexScanDesc scan)
+{
+	SCAN_CHECKS;
+
+	if (scan->indexRelation->rd_indam->amprefetchfirst == NULL)
+		return INDEX_PREFETCH_UNSUPPORTED;
+
+	return scan->indexRelation->rd_indam->amprefetchfirst(scan);
 }
 
 /* ----------------

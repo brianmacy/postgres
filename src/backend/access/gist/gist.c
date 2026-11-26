@@ -109,6 +109,7 @@ gisthandler(PG_FUNCTION_ARGS)
 		.amgettransform = gistgettransform,
 		.amgettuple = NULL,
 		.amgetbitmap = gistgetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = gistendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

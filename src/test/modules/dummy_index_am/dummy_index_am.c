@@ -340,6 +340,7 @@ dihandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = NULL,
+		.amprefetchfirst = NULL,
 		.amendscan = diendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

@@ -174,6 +174,7 @@ bthandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = btgetbitmap,
+		.amprefetchfirst = btprefetchfirst,
 		.amendscan = btendscan,
 		.amposreset = btposreset,
 		.amestimateparallelscan = btestimateparallelscan,
@@ -318,6 +319,15 @@ btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	} while (so->numArrayKeys && _bt_start_prim_scan(scan));
 
 	return ntids;
+}
+
+/*
+ *	btprefetchfirst() -- start reading the leaf page the scan will need first
+ */
+IndexPrefetchResult
+btprefetchfirst(IndexScanDesc scan)
+{
+	return _bt_prefetch_first(scan);
 }
 
 /*

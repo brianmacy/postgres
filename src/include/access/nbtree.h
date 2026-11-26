@@ -1075,6 +1075,7 @@ extern IndexScanBatch btgetbatch(IndexScanDesc scan,
 								 IndexScanBatch priorbatch,
 								 ScanDirection dir);
 extern int64 btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm);
+extern IndexPrefetchResult btprefetchfirst(IndexScanDesc scan);
 extern void btrescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 					 ScanKey orderbys, int norderbys);
 extern void btunguardbatch(IndexScanDesc scan, IndexScanBatch batch);
@@ -1216,6 +1217,7 @@ extern BTStack _bt_search(Relation rel, Relation heaprel, BTScanInsert key,
 extern OffsetNumber _bt_binsrch_insert(Relation rel, BTInsertState insertstate);
 extern int32 _bt_compare(Relation rel, BTScanInsert key, Page page, OffsetNumber offnum);
 extern IndexScanBatch _bt_first(IndexScanDesc scan, ScanDirection dir);
+extern IndexPrefetchResult _bt_prefetch_first(IndexScanDesc scan);
 extern IndexScanBatch _bt_next(IndexScanDesc scan, ScanDirection dir,
 							   IndexScanBatch priorbatch);
 extern Buffer _bt_get_endpoint(Relation rel, uint32 level, bool rightmost);

@@ -94,6 +94,7 @@ spghandler(PG_FUNCTION_ARGS)
 		.amgettransform = spggettransform,
 		.amgettuple = NULL,
 		.amgetbitmap = spggetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = spgendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

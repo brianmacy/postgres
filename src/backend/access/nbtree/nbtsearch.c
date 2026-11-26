@@ -42,6 +42,7 @@ static OffsetNumber _bt_binsrch(Relation rel, BTScanInsert key, Buffer buf);
 static bool _bt_start_read_page(Relation rel, BlockNumber blkno, Buffer *buf);
 static Buffer _bt_getbuf_noting_read(Relation rel, BlockNumber blkno,
 									 int access, bool *readpage);
+static void _bt_init_insertion_key(Relation rel, ScanKey bkey, ScanKey ikey);
 static Buffer _bt_search_level(Relation rel, BTScanInsert key, uint32 level,
 							   bool *readstarted);
 static int	_bt_binsrch_posting(BTScanInsert key, Page page,
@@ -1565,57 +1566,8 @@ _bt_first(IndexScanDesc scan, ScanDirection dir)
 			break;
 		}
 
-		/*
-		 * Ordinary comparison key/search-style key.
-		 *
-		 * Transform the search-style scan key to an insertion scan key by
-		 * replacing the sk_func with the appropriate btree 3-way-comparison
-		 * function.
-		 *
-		 * If scankey operator is not a cross-type comparison, we can use the
-		 * cached comparison function; otherwise gotta look it up in the
-		 * catalogs.  (That can't lead to infinite recursion, since no
-		 * indexscan initiated by syscache lookup will use cross-data-type
-		 * operators.)
-		 *
-		 * We support the convention that sk_subtype == InvalidOid means the
-		 * opclass input type; this hack simplifies life for ScanKeyInit().
-		 */
-		if (bkey->sk_subtype == rel->rd_opcintype[i] ||
-			bkey->sk_subtype == InvalidOid)
-		{
-			FmgrInfo   *procinfo;
-
-			procinfo = index_getprocinfo(rel, bkey->sk_attno, BTORDER_PROC);
-			ScanKeyEntryInitializeWithInfo(inskey.scankeys + i,
-										   bkey->sk_flags,
-										   bkey->sk_attno,
-										   InvalidStrategy,
-										   bkey->sk_subtype,
-										   bkey->sk_collation,
-										   procinfo,
-										   bkey->sk_argument);
-		}
-		else
-		{
-			RegProcedure cmp_proc;
-
-			cmp_proc = get_opfamily_proc(rel->rd_opfamily[i],
-										 rel->rd_opcintype[i],
-										 bkey->sk_subtype, BTORDER_PROC);
-			if (!RegProcedureIsValid(cmp_proc))
-				elog(ERROR, "missing support function %d(%u,%u) for attribute %d of index \"%s\"",
-					 BTORDER_PROC, rel->rd_opcintype[i], bkey->sk_subtype,
-					 bkey->sk_attno, RelationGetRelationName(rel));
-			ScanKeyEntryInitialize(inskey.scankeys + i,
-								   bkey->sk_flags,
-								   bkey->sk_attno,
-								   InvalidStrategy,
-								   bkey->sk_subtype,
-								   bkey->sk_collation,
-								   cmp_proc,
-								   bkey->sk_argument);
-		}
+		/* Ordinary comparison key/search-style key */
+		_bt_init_insertion_key(rel, bkey, inskey.scankeys + i);
 	}
 
 	/*----------
@@ -1990,6 +1942,198 @@ _bt_prefetch_array(IndexScanDesc scan, BTScanInsert inskey, int attr)
 	else if (--so->pfDistance < 2 &&
 			 debug_btree_array_prefetch != BT_ARRAY_PREFETCH_ALWAYS)
 		so->pfActive = false;
+}
+
+/*
+ *	_bt_init_insertion_key() -- Make an insertion scan key entry from an
+ *	ordinary search-style scan key.
+ *
+ * Transform the search-style scan key to an insertion scan key by replacing
+ * the sk_func with the appropriate btree 3-way-comparison function.
+ *
+ * If scankey operator is not a cross-type comparison, we can use the cached
+ * comparison function; otherwise gotta look it up in the catalogs.  (That
+ * can't lead to infinite recursion, since no indexscan initiated by syscache
+ * lookup will use cross-data-type operators.)
+ *
+ * We support the convention that sk_subtype == InvalidOid means the opclass
+ * input type; this hack simplifies life for ScanKeyInit().
+ */
+static void
+_bt_init_insertion_key(Relation rel, ScanKey bkey, ScanKey ikey)
+{
+	int			i = bkey->sk_attno - 1;
+
+	if (bkey->sk_subtype == rel->rd_opcintype[i] ||
+		bkey->sk_subtype == InvalidOid)
+	{
+		FmgrInfo   *procinfo;
+
+		procinfo = index_getprocinfo(rel, bkey->sk_attno, BTORDER_PROC);
+		ScanKeyEntryInitializeWithInfo(ikey,
+									   bkey->sk_flags,
+									   bkey->sk_attno,
+									   InvalidStrategy,
+									   bkey->sk_subtype,
+									   bkey->sk_collation,
+									   procinfo,
+									   bkey->sk_argument);
+	}
+	else
+	{
+		RegProcedure cmp_proc;
+
+		cmp_proc = get_opfamily_proc(rel->rd_opfamily[i],
+									 rel->rd_opcintype[i],
+									 bkey->sk_subtype, BTORDER_PROC);
+		if (!RegProcedureIsValid(cmp_proc))
+			elog(ERROR, "missing support function %d(%u,%u) for attribute %d of index \"%s\"",
+				 BTORDER_PROC, rel->rd_opcintype[i], bkey->sk_subtype,
+				 bkey->sk_attno, RelationGetRelationName(rel));
+		ScanKeyEntryInitialize(ikey,
+							   bkey->sk_flags,
+							   bkey->sk_attno,
+							   InvalidStrategy,
+							   bkey->sk_subtype,
+							   bkey->sk_collation,
+							   cmp_proc,
+							   bkey->sk_argument);
+	}
+}
+
+/*
+ *	_bt_prefetch_first() -- Start reading the leaf page that the scan's first
+ *	descent will need.
+ *
+ * This is btprefetchfirst (see index_prefetch_first).  It's called after
+ * btrescan and before the scan's first btgetbitmap or btgetbatch call,
+ * typically for each of several scans that are about to run one after
+ * another, such as the bitmap index scans below a BitmapOr.  We descend to
+ * level 1 the way _bt_first will, then start an asynchronous read of the leaf
+ * page if it isn't in shared buffers, and return without waiting for it.
+ * When the descent itself reaches a page above the leaf level that isn't in
+ * shared buffers, we start reading that page instead and stop there (see
+ * _bt_search_level).
+ *
+ * We only handle scans whose keys are all "=" keys on a prefix of the index's
+ * columns, one per column, with no arrays: then _bt_first positions the scan
+ * at the first item >= the keys, and so do we.  That covers the arms of an OR
+ * of point lookups.  Scans whose keys have another form return
+ * INDEX_PREFETCH_UNSUPPORTED.  The key values come from the scan's
+ * preprocessed keys, which _bt_first would build anyway (preprocessing is
+ * done once per btrescan).  That also gets us SK_BT_DESC and
+ * SK_BT_NULLS_FIRST, which only preprocessing sets, and tells us when the
+ * scan can't return anything (a NULL key value, say).
+ *
+ * Like _bt_prefetch_array, this is purely advisory: we never use the block
+ * number we found to navigate, and we hold no locks or pins on return.
+ */
+IndexPrefetchResult
+_bt_prefetch_first(IndexScanDesc scan)
+{
+	Relation	rel = scan->indexRelation;
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BTScanInsertData inskey;
+	Buffer		buf;
+	bool		readstarted;
+	uint64		keycols = 0;
+	IndexPrefetchResult result = INDEX_PREFETCH_NONE;
+
+	if (debug_btree_array_prefetch == BT_ARRAY_PREFETCH_OFF ||
+		scan->parallel_scan != NULL ||
+		io_method == IOMETHOD_SYNC || RelationUsesLocalBuffers(rel) ||
+		get_tablespace_io_concurrency(rel->rd_rel->reltablespace) <= 0)
+		return INDEX_PREFETCH_UNSUPPORTED;
+
+	/* There's nothing to prefetch if the root is a leaf (or there's none) */
+	if (_bt_getrootheight(rel) == 0)
+		return INDEX_PREFETCH_UNSUPPORTED;
+
+	/*
+	 * Check the form of the scan's keys before preprocessing: these don't
+	 * depend on the key values, so the caller can stop asking when we return
+	 * INDEX_PREFETCH_UNSUPPORTED.  Every key must be an "=" key without an
+	 * array, and the keys' columns must be a prefix of the index's columns.
+	 */
+	StaticAssertStmt(INDEX_MAX_KEYS <= 64, "keycols needs a bit per index column");
+	if (scan->numberOfKeys == 0)
+		return INDEX_PREFETCH_UNSUPPORTED;
+	for (int i = 0; i < scan->numberOfKeys; i++)
+	{
+		ScanKey		key = &scan->keyData[i];
+
+		if (key->sk_strategy != BTEqualStrategyNumber ||
+			(key->sk_flags & (SK_ROW_HEADER | SK_SEARCHARRAY |
+							  SK_SEARCHNULL | SK_SEARCHNOTNULL)))
+			return INDEX_PREFETCH_UNSUPPORTED;
+		keycols |= UINT64CONST(1) << (key->sk_attno - 1);
+	}
+	if ((keycols & (keycols + 1)) != 0)
+		return INDEX_PREFETCH_UNSUPPORTED;
+
+	/*
+	 * Preprocessing tells us whether the scan can return anything (it can't
+	 * if a key is NULL, say), and leaves one key per column in index column
+	 * order, with SK_BT_DESC and SK_BT_NULLS_FIRST set.  Anything else that
+	 * it leaves us with depends on the key values, such as two keys on the
+	 * same column whose types it couldn't compare; we give up on those for
+	 * this scan only.
+	 */
+	_bt_preprocess_keys(scan);
+	if (!so->qual_ok)
+		return INDEX_PREFETCH_NONE; /* the scan won't read anything */
+	if (so->numArrayKeys != 0)
+		return INDEX_PREFETCH_NONE;
+
+	for (int i = 0; i < so->numberOfKeys; i++)
+	{
+		ScanKey		key = &so->keyData[i];
+
+		if (key->sk_attno != i + 1 ||
+			key->sk_strategy != BTEqualStrategyNumber ||
+			(key->sk_flags & (SK_ISNULL | SK_ROW_HEADER)))
+			return INDEX_PREFETCH_NONE;
+
+		_bt_init_insertion_key(rel, key, inskey.scankeys + i);
+	}
+	_bt_metaversion(rel, &inskey.heapkeyspace, &inskey.allequalimage);
+	inskey.anynullkeys = false; /* unused */
+	inskey.nextkey = false;
+	inskey.backward = false;	/* bitmap index scans are always forward */
+	inskey.scantid = NULL;
+	inskey.keysz = so->numberOfKeys;
+
+	buf = _bt_search_level(rel, &inskey, 1, &readstarted);
+	if (readstarted)
+		result = INDEX_PREFETCH_STARTED;
+	else if (BufferIsValid(buf))
+	{
+		Page		page = BufferGetPage(buf);
+		OffsetNumber offnum;
+		IndexTuple	itup;
+		BlockNumber leaf;
+
+		offnum = _bt_binsrch(rel, &inskey, buf);
+		itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, offnum));
+		leaf = BTreeTupleGetDownLink(itup);
+		_bt_relbuf(rel, buf);
+
+		if (_bt_start_read_page(rel, leaf, &buf))
+			result = INDEX_PREFETCH_STARTED;
+		else
+			ReleaseBuffer(buf);
+	}
+	else
+		return INDEX_PREFETCH_NONE; /* index is empty, or root is a leaf */
+
+	if (scan->instrument)
+	{
+		scan->instrument->npageprefetches++;
+		if (result == INDEX_PREFETCH_STARTED)
+			scan->instrument->npageprefetchreads++;
+	}
+
+	return result;
 }
 
 /*

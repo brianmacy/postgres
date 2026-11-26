@@ -123,6 +123,38 @@ MultiExecBitmapIndexScan(BitmapIndexScanState *node)
 }
 
 /* ----------------------------------------------------------------
+ *		ExecBitmapIndexScanPrefetch
+ *
+ *		Start reading the index pages that the node's next execution will
+ *		need first, without waiting for them (see index_prefetch_first).
+ *		Used by BitmapOr for the children after the one it's about to run.
+ *
+ *		We first bring the scan up to date the way the node's execution
+ *		would: do the rescan that MultiExecProcNode would do for a changed
+ *		parameter, and set up runtime keys as MultiExecBitmapIndexScan
+ *		would.  Neither is repeated when the node runs.
+ * ----------------------------------------------------------------
+ */
+IndexPrefetchResult
+ExecBitmapIndexScanPrefetch(BitmapIndexScanState *node)
+{
+	/*
+	 * Array keys that the index AM doesn't handle itself mean that the node
+	 * runs several scans; don't bother
+	 */
+	if (node->biss_NumArrayKeys != 0)
+		return INDEX_PREFETCH_UNSUPPORTED;
+
+	if (node->ss.ps.chgParam != NULL)
+		ExecReScan((PlanState *) node);
+
+	if (!node->biss_RuntimeKeysReady && node->biss_NumRuntimeKeys != 0)
+		ExecReScan((PlanState *) node);
+
+	return index_prefetch_first(node->biss_ScanDesc);
+}
+
+/* ----------------------------------------------------------------
  *		ExecReScanBitmapIndexScan(node)
  *
  *		Recalculates the values of any scan keys whose value depends on

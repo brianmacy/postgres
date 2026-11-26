@@ -304,6 +304,7 @@ brinhandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = bringetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = brinendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

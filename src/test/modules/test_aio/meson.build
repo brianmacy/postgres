@@ -35,6 +35,7 @@ tests += {
       't/003_initdb.pl',
       't/004_read_stream.pl',
       't/005_btree_array_prefetch.pl',
+      't/006_bitmapor_prefetch.pl',
     ],
   },
 }

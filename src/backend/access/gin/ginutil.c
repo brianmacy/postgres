@@ -89,6 +89,7 @@ ginhandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = gingetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = ginendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

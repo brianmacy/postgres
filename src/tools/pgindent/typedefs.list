@@ -1327,6 +1327,7 @@ IndexOnlyScanState
 IndexOptInfo
 IndexOrderByDistance
 IndexPath
+IndexPrefetchResult
 IndexRuntimeKeyInfo
 IndexScan
 IndexScanBatch
@@ -3599,6 +3600,7 @@ amkillitemsbatch_function
 amoptions_function
 amparallelrescan_function
 amposreset_function
+amprefetchfirst_function
 amproperty_function
 amrescan_function
 amtranslate_cmptype_function

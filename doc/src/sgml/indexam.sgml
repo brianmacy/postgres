@@ -174,6 +174,7 @@ typedef struct IndexAmRoutine
     amgettransform_function amgettransform; /* can be NULL */
     amgettuple_function amgettuple;     /* can be NULL */
     amgetbitmap_function amgetbitmap;   /* can be NULL */
+    amprefetchfirst_function amprefetchfirst;   /* can be NULL */
     amendscan_function amendscan;
     amposreset_function amposreset; /* can be NULL */
 
@@ -1276,6 +1277,35 @@ amgetbitmap (IndexScanDesc scan,
    The released batch is cached internally and reused by the next
    <function>batchscan_alloc</function> call, avoiding repeated
    memory allocation during the bitmap scan.
+  </para>
+
+  <para>
+<programlisting>
+IndexPrefetchResult
+amprefetchfirst (IndexScanDesc scan);
+</programlisting>
+   Start reading the index page or pages that the scan's first
+   <function>amgetbitmap</function> or <function>amgetbatch</function> call
+   will need, without waiting for the reads to complete.  This is called after
+   <function>amrescan</function> and before the scan's first
+   <function>amgetbitmap</function> or <function>amgetbatch</function> call,
+   typically for each of several scans that are about to be run one after
+   another, so that their reads can be in progress at the same time (a
+   <literal>BitmapOr</literal> plan node does this for its bitmap index scans).
+   It is purely advisory: it may start no reads at all, and it must not change
+   the scan's results.  It must not hold any buffer pins or locks on return.
+   The result is <literal>INDEX_PREFETCH_STARTED</literal> if a read was
+   started, <literal>INDEX_PREFETCH_NONE</literal> if not (for example because
+   the pages are already in shared buffers), or
+   <literal>INDEX_PREFETCH_UNSUPPORTED</literal> if the access method can't
+   prefetch for scans whose keys have the form of this scan's, whatever their
+   values, in which case the caller doesn't need to ask again for this scan.
+  </para>
+
+  <para>
+   The <function>amprefetchfirst</function> function is optional.  If it isn't
+   provided, the <structfield>amprefetchfirst</structfield> field in its
+   <structname>IndexAmRoutine</structname> struct must be set to NULL.
   </para>
 
   <para>

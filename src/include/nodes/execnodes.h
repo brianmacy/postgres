@@ -1620,6 +1620,11 @@ typedef struct BitmapOrState
 	PlanState	ps;				/* its first field is NodeTag */
 	PlanState **bitmapplans;	/* array of PlanStates for my inputs */
 	int			nplans;			/* number of input plans */
+	/* prefetching of the inputs' first index pages (see nodeBitmapOr.c) */
+	bool	   *pfskip;			/* per input: don't try to prefetch */
+	bool		pfactive;		/* prefetching? */
+	int			pfdistance;		/* lookahead distance, in inputs */
+	int			pfmaxdistance;	/* its maximum, or -1 if not computed yet */
 } BitmapOrState;
 
 /* ----------------------------------------------------------------

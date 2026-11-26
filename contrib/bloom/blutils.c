@@ -152,6 +152,7 @@ blhandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = blgetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = blendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

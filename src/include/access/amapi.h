@@ -220,6 +220,9 @@ typedef void (*amgettransform_function) (IndexScanDesc scan,
 typedef int64 (*amgetbitmap_function) (IndexScanDesc scan,
 									   TIDBitmap *tbm);
 
+/* start reading the pages that the scan's first fetch will need */
+typedef IndexPrefetchResult (*amprefetchfirst_function) (IndexScanDesc scan);
+
 /* end index scan */
 typedef void (*amendscan_function) (IndexScanDesc scan);
 
@@ -332,6 +335,7 @@ typedef struct IndexAmRoutine
 	amgettransform_function amgettransform; /* can be NULL */
 	amgettuple_function amgettuple; /* can be NULL */
 	amgetbitmap_function amgetbitmap;	/* can be NULL */
+	amprefetchfirst_function amprefetchfirst;	/* can be NULL */
 	amendscan_function amendscan;
 	amposreset_function amposreset; /* can be NULL */
 

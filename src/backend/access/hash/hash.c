@@ -120,6 +120,7 @@ hashhandler(PG_FUNCTION_ARGS)
 		.amgettransform = NULL,
 		.amgettuple = NULL,
 		.amgetbitmap = hashgetbitmap,
+		.amprefetchfirst = NULL,
 		.amendscan = hashendscan,
 		.amposreset = NULL,
 		.amestimateparallelscan = NULL,

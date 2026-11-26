@@ -103,6 +103,17 @@ typedef struct SysScanDescData *SysScanDesc;
 typedef struct ParallelIndexScanDescData *ParallelIndexScanDesc;
 
 /*
+ * Result of index_prefetch_first (and of an index AM's amprefetchfirst)
+ */
+typedef enum IndexPrefetchResult
+{
+	INDEX_PREFETCH_UNSUPPORTED, /* can't prefetch for scans with keys of this
+								 * form, whatever their values */
+	INDEX_PREFETCH_NONE,		/* no read was started */
+	INDEX_PREFETCH_STARTED,		/* started reading at least one page */
+} IndexPrefetchResult;
+
+/*
  * Enumeration specifying the type of uniqueness check to perform in
  * index_insert().
  *
@@ -185,6 +196,7 @@ extern IndexScanDesc index_beginscan_parallel(Relation heaprel,
 											  ParallelIndexScanDesc pscan,
 											  uint32 flags);
 extern int64 index_getbitmap(IndexScanDesc scan, TIDBitmap *bitmap);
+extern IndexPrefetchResult index_prefetch_first(IndexScanDesc scan);
 
 extern IndexBulkDeleteResult *index_bulk_delete(IndexVacuumInfo *info,
 												IndexBulkDeleteResult *istat,
