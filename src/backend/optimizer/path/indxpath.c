@@ -1645,7 +1645,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 		Path	   *bitmapqual;
 		ListCell   *j;
 		List	   *groupedArgs;
-		List	   *inner_other_clauses = NIL;
+		List	   *inner_other_clauses;
 
 		/* Ignore RestrictInfos that aren't ORs */
 		if (!restriction_is_or_clause(rinfo))
@@ -1664,19 +1664,19 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 		 */
 		groupedArgs = group_similar_or_args(root, rel, rinfo);
 
-		if (groupedArgs != ((BoolExpr *) rinfo->orclause)->args)
-		{
-			/*
-			 * Some parts of the rinfo were probably grouped.  In this case,
-			 * we have a set of sub-rinfos that together are an exact
-			 * duplicate of rinfo.  Thus, we need to remove the rinfo from
-			 * other clauses. match_clauses_to_index detects duplicated
-			 * iclauses by comparing pointers to original rinfos that would be
-			 * different.  So, we must delete rinfo to avoid de-facto
-			 * duplicated clauses in the index clauses list.
-			 */
-			inner_other_clauses = list_delete(list_copy(all_clauses), rinfo);
-		}
+		/*
+		 * The arms are matched with the OR clause itself removed from the
+		 * other clauses.  Each arm implies the OR, so the OR is redundant as
+		 * a condition of an arm's index scan, and if
+		 * match_orclause_to_indexcol turned it into an index condition, it
+		 * would be ANDed into every arm, counting its selectivity twice.
+		 * Also, if some parts of the rinfo were grouped, the sub-rinfos
+		 * together are an exact duplicate of rinfo, and
+		 * match_clauses_to_index detects duplicated iclauses by comparing
+		 * pointers to original rinfos that would be different, so leaving
+		 * rinfo in would duplicate index clauses.
+		 */
+		inner_other_clauses = list_delete(list_copy(all_clauses), rinfo);
 
 		foreach(j, groupedArgs)
 		{
@@ -1690,13 +1690,13 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 andargs,
-											 all_clauses);
+											 inner_other_clauses);
 
 				/* Recurse in case there are sub-ORs */
 				indlist = list_concat(indlist,
 									  generate_bitmap_or_paths(root, rel,
 															   andargs,
-															   all_clauses));
+															   inner_other_clauses));
 			}
 			else if (restriction_is_or_clause(castNode(RestrictInfo, orarg)))
 			{
@@ -1730,7 +1730,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 orargs,
-											 all_clauses);
+											 inner_other_clauses);
 			}
 
 			/*
@@ -1751,8 +1751,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 			pathlist = lappend(pathlist, bitmapqual);
 		}
 
-		if (inner_other_clauses != NIL)
-			list_free(inner_other_clauses);
+		list_free(inner_other_clauses);
 
 		/*
 		 * If we have a match for every arm, then turn them into a
