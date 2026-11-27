@@ -25,6 +25,9 @@ $node->start();
 # handling of their termination.
 test_number_of_io_workers_dynamic($node);
 
+# Test executing I/O in the backend when no I/O worker is idle.
+test_sync_fallback($node);
+
 $node->stop();
 
 done_testing();
@@ -54,6 +57,70 @@ sub test_number_of_io_workers_dynamic
 		$prev_worker_count =
 		  change_number_of_io_workers($node, $worker_count,
 			$prev_worker_count, 0);
+	}
+}
+
+sub test_sync_fallback
+{
+	my $node = shift;
+
+  SKIP:
+	{
+		skip 'Injection points not supported by this build', 3
+		  unless $ENV{enable_injection_points} eq 'yes';
+
+		$node->safe_psql(
+			'postgres', qq(
+ALTER SYSTEM SET io_min_workers = 1;
+ALTER SYSTEM SET io_max_workers = 1;
+ALTER SYSTEM SET debug_io_worker_sync_fallback = on;
+SELECT pg_reload_conf();
+));
+		check_io_worker_count($node, 1);
+
+		$node->safe_psql(
+			'postgres', qq(
+CREATE EXTENSION injection_points;
+CREATE EXTENSION test_aio;
+CREATE TABLE tbl_fallback_a AS SELECT generate_series(1, 1000) AS i;
+CREATE TABLE tbl_fallback_b AS SELECT generate_series(1, 1000) AS i;
+CHECKPOINT;
+SELECT evict_rel('tbl_fallback_a');
+SELECT evict_rel('tbl_fallback_b');
+SELECT injection_points_attach('aio-worker-after-reopen', 'wait');
+));
+
+		# Make the only I/O worker busy with a read for another backend.
+		my $psql = $node->background_psql('postgres');
+		$psql->query_until(
+			qr/reading/, qq(
+\\echo reading
+SELECT count(*) FROM tbl_fallback_a;
+));
+		$node->wait_for_event('io worker', 'aio-worker-after-reopen');
+
+		# This read can't be queued for the worker, so we execute it.  Without
+		# the fallback it would wait for the worker, so give up after a while
+		# and wake the worker up before checking, or the test would hang.
+		my ($count, $timed_out);
+		$node->psql(
+			'postgres', 'SELECT count(*) FROM tbl_fallback_b',
+			stdout => \$count,
+			timeout => $PostgreSQL::Test::Utils::timeout_default,
+			timed_out => \$timed_out);
+
+		$node->safe_psql(
+			'postgres', qq(
+SELECT injection_points_detach('aio-worker-after-reopen');
+SELECT injection_points_wakeup('aio-worker-after-reopen');
+));
+		$psql->quit;
+
+		is($count, '1000',
+			'read executed in the backend while no I/O worker is idle');
+
+		is($node->safe_psql('postgres', 'SELECT count(*) FROM tbl_fallback_a'),
+			'1000', 'read by the I/O worker completed after wakeup');
 	}
 }
 

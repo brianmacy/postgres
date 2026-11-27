@@ -132,6 +132,7 @@ int			io_min_workers = 2;
 int			io_max_workers = 8;
 int			io_worker_idle_timeout = 60000;
 int			io_worker_launch_interval = 100;
+bool		debug_io_worker_sync_fallback = false;
 
 
 static int	io_worker_queue_size = 64;
@@ -490,7 +491,23 @@ pgaio_worker_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 	for (int i = 0; i < num_staged_ios; i++)
 		pgaio_io_prepare_submit(staged_ios[i]);
 
-	if (LWLockConditionalAcquire(AioWorkerSubmissionQueueLock, LW_EXCLUSIVE))
+	/*
+	 * If no worker is idle and the pool can't grow, queued IOs would wait for
+	 * the workers to finish the IOs they are executing, so that no more IOs
+	 * than there are workers are ever in flight.  Optionally execute them in
+	 * this backend instead.  These are unlocked reads, but a stale or torn
+	 * value only leads to this batch of IOs being executed in the wrong
+	 * place.
+	 */
+	if (debug_io_worker_sync_fallback &&
+		io_worker_control->nworkers >= io_max_workers &&
+		pgaio_workerset_is_empty(&io_worker_control->idle_workerset))
+	{
+		/* do everything synchronously, no wakeup needed */
+		synchronous_ios = staged_ios;
+		nsync = num_staged_ios;
+	}
+	else if (LWLockConditionalAcquire(AioWorkerSubmissionQueueLock, LW_EXCLUSIVE))
 	{
 		for (int i = 0; i < num_staged_ios; ++i)
 		{

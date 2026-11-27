@@ -12967,6 +12967,28 @@ dynamic_library_path = '/usr/local/lib/postgresql:$libdir'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-debug-io-worker-sync-fallback" xreflabel="debug_io_worker_sync_fallback">
+      <term><varname>debug_io_worker_sync_fallback</varname> (<type>boolean</type>)
+      <indexterm>
+        <primary><varname>debug_io_worker_sync_fallback</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When <xref linkend="guc-io-method"/> is <literal>worker</literal>, an
+        I/O submitted while no I/O worker is idle waits until a worker is
+        free, so no more I/Os than there are workers are executed at the same
+        time.  If this parameter is on and the number of I/O workers is
+        already at <xref linkend="guc-io-max-workers"/>, such I/O is instead
+        executed synchronously by the process that submitted it.  The default
+        is <literal>off</literal>.
+        This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command
+        line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-debug-parallel-query" xreflabel="debug_parallel_query">
       <term><varname>debug_parallel_query</varname> (<type>enum</type>)
       <indexterm>

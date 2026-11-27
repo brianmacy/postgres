@@ -684,6 +684,13 @@
   assign_hook => 'assign_debug_io_direct',
 },
 
+{ name => 'debug_io_worker_sync_fallback', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Executes I/O in the submitting backend when no I/O worker is idle and the pool is at its maximum.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_io_worker_sync_fallback',
+  boot_val => 'false',
+},
+
 { name => 'debug_logical_replication_streaming', type => 'enum', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Forces immediate streaming or serialization of changes in large transactions.',
   long_desc => 'On the publisher, it allows streaming or serializing each change in logical decoding. On the subscriber, it allows serialization of all changes to files and notifies the parallel apply workers to read and apply them at the end of the transaction.',

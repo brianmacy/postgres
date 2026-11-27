@@ -22,6 +22,7 @@ extern PGDLLIMPORT int io_min_workers;
 extern PGDLLIMPORT int io_max_workers;
 extern PGDLLIMPORT int io_worker_idle_timeout;
 extern PGDLLIMPORT int io_worker_launch_interval;
+extern PGDLLIMPORT bool debug_io_worker_sync_fallback;
 
 /* Interfaces visible to the postmaster. */
 extern bool pgaio_worker_pm_test_grow_signal_sent(void);
