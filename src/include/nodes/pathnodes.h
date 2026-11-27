@@ -2177,6 +2177,13 @@ typedef struct BitmapOrPath
 	Path		path;
 	List	   *bitmapquals;	/* IndexPaths and BitmapAndPaths */
 	Selectivity bitmapselectivity;
+
+	/*
+	 * The OR clause this path implements, if built from one, else NULL.  Used
+	 * only while choosing bitmap paths for the base relation, so it is not
+	 * translated by reparameterize_path_by_child().
+	 */
+	struct RestrictInfo *orclause;
 } BitmapOrPath;
 
 /*

@@ -1293,6 +1293,7 @@ create_bitmap_or_path(PlannerInfo *root,
 	pathnode->path.pathkeys = NIL;	/* always unordered */
 
 	pathnode->bitmapquals = bitmapquals;
+	pathnode->orclause = NULL;
 
 	/* this sets bitmapselectivity as well as the regular cost fields: */
 	cost_bitmap_or_node(pathnode, root);

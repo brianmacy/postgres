@@ -121,7 +121,8 @@ static Cost bitmap_and_cost_est(PlannerInfo *root, RelOptInfo *rel,
 								List *paths);
 static PathClauseUsage *classify_index_clause_usage(Path *path,
 													List **clauselist);
-static void find_indexpath_quals(Path *bitmapqual, List **quals, List **preds);
+static void find_indexpath_quals(Path *bitmapqual, List **quals, List **preds,
+								 int *norclauses);
 static int	find_list_position(Node *node, List **nodelist);
 static bool check_index_only(RelOptInfo *rel, IndexOptInfo *index);
 static double get_loop_count(PlannerInfo *root, Index cur_relid, Relids outer_relids);
@@ -1759,8 +1760,10 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 		 */
 		if (pathlist != NIL)
 		{
-			bitmapqual = (Path *) create_bitmap_or_path(root, rel, pathlist);
-			result = lappend(result, bitmapqual);
+			BitmapOrPath *opath = create_bitmap_or_path(root, rel, pathlist);
+
+			opath->orclause = rinfo;
+			result = lappend(result, opath);
 		}
 	}
 
@@ -1906,9 +1909,10 @@ choose_bitmap_and(PlannerInfo *root, RelOptInfo *rel, List *paths)
 	 * whether adding on any of the later indexes results in an AND path with
 	 * cheaper total cost than before.  Then take the cheapest AND group.
 	 *
-	 * Note: paths that are either clauseless or unclassifiable will have
-	 * empty clauseids, so that they will not be rejected by the clauseids
-	 * filter here, nor will they cause later paths to be rejected by it.
+	 * Note: paths that are clauseless will have empty clauseids, and
+	 * unclassifiable ones will have only their OR clauses in clauseids, so
+	 * that the clauseids filter here rejects them, or later paths because of
+	 * them, only for using the same OR clause.
 	 */
 	for (i = 0; i < npaths; i++)
 	{
@@ -2085,6 +2089,7 @@ classify_index_clause_usage(Path *path, List **clauselist)
 {
 	PathClauseUsage *result;
 	Bitmapset  *clauseids;
+	int			norclauses = 0;
 	ListCell   *lc;
 
 	result = palloc_object(PathClauseUsage);
@@ -2093,7 +2098,7 @@ classify_index_clause_usage(Path *path, List **clauselist)
 	/* Recursively find the quals and preds used by the path */
 	result->quals = NIL;
 	result->preds = NIL;
-	find_indexpath_quals(path, &result->quals, &result->preds);
+	find_indexpath_quals(path, &result->quals, &result->preds, &norclauses);
 
 	/*
 	 * Some machine-generated queries have outlandish numbers of qual clauses.
@@ -2101,11 +2106,29 @@ classify_index_clause_usage(Path *path, List **clauselist)
 	 * classification step, we want to limit the number of entries we can
 	 * accumulate in *clauselist.  Treat any path with more than 100 quals +
 	 * preds as unclassifiable, which will cause calling code to consider it
-	 * distinct from all other paths.
+	 * distinct from all other paths.  The OR clauses of BitmapOrPaths, which
+	 * find_indexpath_quals reports in addition to their inputs' quals, don't
+	 * count.
 	 */
-	if (list_length(result->quals) + list_length(result->preds) > 100)
+	if (list_length(result->quals) - norclauses +
+		list_length(result->preds) > 100)
 	{
-		result->clauseids = NULL;
+		/*
+		 * Still record any OR clauses, which are few.  A BitmapOrPath built
+		 * from an OR clause and an index path using a condition derived from
+		 * that same OR clause must never be ANDed (see find_indexpath_quals),
+		 * and an OR with more than 100 arms is just the case for that.
+		 */
+		clauseids = NULL;
+		foreach(lc, result->quals)
+		{
+			Node	   *node = (Node *) lfirst(lc);
+
+			if (is_orclause(node))
+				clauseids = bms_add_member(clauseids,
+										   find_list_position(node, clauselist));
+		}
+		result->clauseids = clauseids;
 		result->unclassifiable = true;
 		return result;
 	}
@@ -2139,7 +2162,8 @@ classify_index_clause_usage(Path *path, List **clauselist)
  * Given the Path structure for a plain or bitmap indexscan, extract lists
  * of all the index clauses and index predicate conditions used in the Path.
  * These are appended to the initial contents of *quals and *preds (hence
- * caller should initialize those to NIL).
+ * caller should initialize those to NIL).  For a BitmapOrPath built from an
+ * OR clause, that OR clause is reported too, and *norclauses is incremented.
  *
  * Note we are not trying to produce an accurate representation of the AND/OR
  * semantics of the Path, but just find out all the base conditions used.
@@ -2149,7 +2173,8 @@ classify_index_clause_usage(Path *path, List **clauselist)
  * modify the lists (eg, by concat'ing with other lists).
  */
 static void
-find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
+find_indexpath_quals(Path *bitmapqual, List **quals, List **preds,
+					 int *norclauses)
 {
 	if (IsA(bitmapqual, BitmapAndPath))
 	{
@@ -2158,7 +2183,7 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 
 		foreach(l, apath->bitmapquals)
 		{
-			find_indexpath_quals((Path *) lfirst(l), quals, preds);
+			find_indexpath_quals((Path *) lfirst(l), quals, preds, norclauses);
 		}
 	}
 	else if (IsA(bitmapqual, BitmapOrPath))
@@ -2168,7 +2193,19 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 
 		foreach(l, opath->bitmapquals)
 		{
-			find_indexpath_quals((Path *) lfirst(l), quals, preds);
+			find_indexpath_quals((Path *) lfirst(l), quals, preds, norclauses);
+		}
+
+		/*
+		 * Also report the OR clause the path implements.  An index path can
+		 * use that same OR clause through an index condition derived from it
+		 * (see match_orclause_to_indexcol); ANDing the two would count the
+		 * OR's selectivity twice.
+		 */
+		if (opath->orclause)
+		{
+			*quals = lappend(*quals, opath->orclause->clause);
+			(*norclauses)++;
 		}
 	}
 	else if (IsA(bitmapqual, IndexPath))
@@ -3281,6 +3318,123 @@ match_rowcompare_to_indexcol(PlannerInfo *root,
 }
 
 /*
+ * State for matching the arms of an OR clause to one index column, see
+ * match_orclause_to_indexcol().  The operator, comparison type and input
+ * collation are those of the first matched arm; every later arm must agree.
+ */
+typedef struct OrArmMatchState
+{
+	bool		matched;		/* has any arm matched yet? */
+	Oid			opno;			/* operator, with the index key on the left */
+	Oid			consttype;		/* type of the non-index operand */
+	Oid			inputcollid;	/* input collation of the operator */
+	Node	   *indexExpr;		/* index key operand of the latest match */
+} OrArmMatchState;
+
+/*
+ * match_orclause_arm()
+ *	  Subroutine of match_orclause_to_indexcol(): check one clause of an OR
+ *	  arm.
+ *
+ * The clause must be of the form (indexkey operator expr) or (expr operator
+ * indexkey) for the given index column, where expr does not reference the
+ * index's relation and is not volatile, and its operator, type and collation
+ * must agree with the arms matched so far.  On success, return expr and
+ * update *state.  Otherwise return NULL and leave *state unchanged.
+ */
+static Node *
+match_orclause_arm(RestrictInfo *subRinfo,
+				   int indexcol,
+				   IndexOptInfo *index,
+				   OrArmMatchState *state)
+{
+	Index		indexRelid = index->rel->relid;
+	OpExpr	   *subClause;
+	Oid			opno;
+	Oid			consttype;
+	Node	   *leftop,
+			   *rightop;
+	Node	   *indexExpr;
+	Node	   *constExpr;
+
+	/* Only operator clauses can match */
+	if (!IsA(subRinfo->clause, OpExpr))
+		return NULL;
+
+	subClause = (OpExpr *) subRinfo->clause;
+	opno = subClause->opno;
+
+	/* Only binary operators can match */
+	if (list_length(subClause->args) != 2)
+		return NULL;
+
+	/*
+	 * Check for clauses of the form: (indexkey operator constant) or
+	 * (constant operator indexkey).  These tests should agree with
+	 * match_opclause_to_indexcol.
+	 */
+	leftop = (Node *) linitial(subClause->args);
+	rightop = (Node *) lsecond(subClause->args);
+	if (match_index_to_operand(leftop, indexcol, index) &&
+		!bms_is_member(indexRelid, subRinfo->right_relids) &&
+		!contain_volatile_functions(rightop))
+	{
+		indexExpr = leftop;
+		constExpr = rightop;
+	}
+	else if (match_index_to_operand(rightop, indexcol, index) &&
+			 !bms_is_member(indexRelid, subRinfo->left_relids) &&
+			 !contain_volatile_functions(leftop))
+	{
+		opno = get_commutator(opno);
+		if (!OidIsValid(opno))
+		{
+			/* commutator doesn't exist, we can't reverse the order */
+			return NULL;
+		}
+		indexExpr = rightop;
+		constExpr = leftop;
+	}
+	else
+		return NULL;
+
+	consttype = exprType(constExpr);
+
+	if (!state->matched)
+	{
+		/*
+		 * Check that the operator is presented in the opfamily and that the
+		 * expression collation matches the index collation.  Also, there must
+		 * be an array type to construct an array later.
+		 */
+		if (!IndexCollMatchesExprColl(index->indexcollations[indexcol],
+									  subClause->inputcollid) ||
+			!op_in_opfamily(opno, index->opfamily[indexcol]) ||
+			!OidIsValid(get_array_type(consttype)))
+			return NULL;
+
+		/*
+		 * Disallow if either type is RECORD, mainly because we can't be
+		 * positive that all the RHS expressions are the same record type.
+		 */
+		if (consttype == RECORDOID || exprType(indexExpr) == RECORDOID)
+			return NULL;
+
+		state->matched = true;
+		state->opno = opno;
+		state->consttype = consttype;
+		state->inputcollid = subClause->inputcollid;
+	}
+	else if (state->opno != opno ||
+			 state->inputcollid != subClause->inputcollid ||
+			 state->consttype != consttype)
+		return NULL;
+
+	state->indexExpr = indexExpr;
+	return constExpr;
+}
+
+/*
  * match_orclause_to_indexcol()
  *	  Handles the OR-expr case for match_clause_to_indexcol() in the case
  *	  when it could be transformed to ScalarArrayOpExpr.
@@ -3289,6 +3443,17 @@ match_rowcompare_to_indexcol(PlannerInfo *root,
  * single SAOP expression matching the target index column.  On success,
  * return an IndexClause containing the transformed expression.
  * Return NULL if the transformation fails.
+ *
+ * An arm may also be an AND clause, as in the expansion of a row-constructor
+ * IN list "(a, b) IN ((1, 2), (3, 4))".  Such an arm implies each of its
+ * clauses, so one clause per arm that matches the index column is enough to
+ * derive a SAOP: "a = ANY ('{1, 3}')".  The SAOP is then weaker than the OR
+ * clause, so the IndexClause is marked lossy and the OR clause is still
+ * checked against every row the index returns.  This replaces one index scan
+ * per arm (a BitmapOr) with a single scan, whenever the planner prefers it on
+ * cost.  Only the first index column that the arms constrain is used, as for
+ * any clause (see match_clause_to_index): a SAOP on each of several columns
+ * would be costed by btcostestimate as the product of their array sizes.
  */
 static IndexClause *
 match_orclause_to_indexcol(PlannerInfo *root,
@@ -3298,14 +3463,9 @@ match_orclause_to_indexcol(PlannerInfo *root,
 {
 	BoolExpr   *orclause = (BoolExpr *) rinfo->orclause;
 	List	   *consts = NIL;
-	Node	   *indexExpr = NULL;
-	Oid			matchOpno = InvalidOid;
-	Oid			consttype = InvalidOid;
-	Oid			arraytype = InvalidOid;
-	Oid			inputcollid = InvalidOid;
-	bool		firstTime = true;
+	OrArmMatchState state = {0};
 	bool		haveNonConst = false;
-	Index		indexRelid = index->rel->relid;
+	bool		lossy = false;
 	ScalarArrayOpExpr *saopexpr;
 	IndexClause *iclause;
 	ListCell   *lc;
@@ -3317,105 +3477,45 @@ match_orclause_to_indexcol(PlannerInfo *root,
 	/*
 	 * Try to convert a list of OR-clauses to a single SAOP expression. Each
 	 * OR entry must be in the form: (indexkey operator constant) or (constant
-	 * operator indexkey).  Operators of all the entries must match.  On
-	 * discovery of anything unsupported, we give up by breaking out of the
-	 * loop immediately and returning NULL.
+	 * operator indexkey), or be an AND clause with at least one clause of
+	 * that form.  Operators of all the entries must match.  On discovery of
+	 * anything unsupported, we give up by breaking out of the loop
+	 * immediately and returning NULL.
 	 */
 	foreach(lc, orclause->args)
 	{
-		RestrictInfo *subRinfo = (RestrictInfo *) lfirst(lc);
-		OpExpr	   *subClause;
-		Oid			opno;
-		Node	   *leftop,
-				   *rightop;
-		Node	   *constExpr;
+		Node	   *orarg = (Node *) lfirst(lc);
+		Node	   *constExpr = NULL;
 
-		/* If it's not a RestrictInfo (i.e. it's a sub-AND), we can't use it */
-		if (!IsA(subRinfo, RestrictInfo))
-			break;
-
-		/* Only operator clauses can match */
-		if (!IsA(subRinfo->clause, OpExpr))
-			break;
-
-		subClause = (OpExpr *) subRinfo->clause;
-		opno = subClause->opno;
-
-		/* Only binary operators can match */
-		if (list_length(subClause->args) != 2)
-			break;
-
-		/*
-		 * Check for clauses of the form: (indexkey operator constant) or
-		 * (constant operator indexkey).  These tests should agree with
-		 * match_opclause_to_indexcol.
-		 */
-		leftop = (Node *) linitial(subClause->args);
-		rightop = (Node *) lsecond(subClause->args);
-		if (match_index_to_operand(leftop, indexcol, index) &&
-			!bms_is_member(indexRelid, subRinfo->right_relids) &&
-			!contain_volatile_functions(rightop))
+		if (IsA(orarg, RestrictInfo))
+			constExpr = match_orclause_arm((RestrictInfo *) orarg, indexcol,
+										   index, &state);
+		else if (is_andclause(orarg))
 		{
-			indexExpr = leftop;
-			constExpr = rightop;
-		}
-		else if (match_index_to_operand(rightop, indexcol, index) &&
-				 !bms_is_member(indexRelid, subRinfo->left_relids) &&
-				 !contain_volatile_functions(leftop))
-		{
-			opno = get_commutator(opno);
-			if (!OidIsValid(opno))
+			ListCell   *lc2;
+
+			/*
+			 * Use the first of the AND's clauses that matches.  The first
+			 * match fixes the operator, so an arm such as "a > 5 AND a = 7"
+			 * followed by "a = 1 AND b = 2" is not converted; that is only a
+			 * missed optimization.
+			 */
+			foreach(lc2, ((BoolExpr *) orarg)->args)
 			{
-				/* commutator doesn't exist, we can't reverse the order */
-				break;
+				RestrictInfo *andRinfo = lfirst_node(RestrictInfo, lc2);
+
+				constExpr = match_orclause_arm(andRinfo, indexcol, index,
+											   &state);
+				if (constExpr != NULL)
+				{
+					lossy = true;
+					break;
+				}
 			}
-			indexExpr = rightop;
-			constExpr = leftop;
 		}
-		else
-		{
+
+		if (constExpr == NULL)
 			break;
-		}
-
-		/*
-		 * Save information about the operator, type, and collation for the
-		 * first matching qual.  Then, check that subsequent quals match the
-		 * first.
-		 */
-		if (firstTime)
-		{
-			matchOpno = opno;
-			consttype = exprType(constExpr);
-			arraytype = get_array_type(consttype);
-			inputcollid = subClause->inputcollid;
-
-			/*
-			 * Check that the operator is presented in the opfamily and that
-			 * the expression collation matches the index collation.  Also,
-			 * there must be an array type to construct an array later.
-			 */
-			if (!IndexCollMatchesExprColl(index->indexcollations[indexcol],
-										  inputcollid) ||
-				!op_in_opfamily(matchOpno, index->opfamily[indexcol]) ||
-				!OidIsValid(arraytype))
-				break;
-
-			/*
-			 * Disallow if either type is RECORD, mainly because we can't be
-			 * positive that all the RHS expressions are the same record type.
-			 */
-			if (consttype == RECORDOID || exprType(indexExpr) == RECORDOID)
-				break;
-
-			firstTime = false;
-		}
-		else
-		{
-			if (matchOpno != opno ||
-				inputcollid != subClause->inputcollid ||
-				consttype != exprType(constExpr))
-				break;
-		}
 
 		/*
 		 * The righthand inputs don't necessarily have to be plain Consts, but
@@ -3433,7 +3533,7 @@ match_orclause_to_indexcol(PlannerInfo *root,
 	 * the OR list was somehow empty (it shouldn't be).  Return NULL to
 	 * indicate the conversion failed.
 	 */
-	if (lc != NULL || indexExpr == NULL)
+	if (lc != NULL || state.indexExpr == NULL)
 	{
 		list_free(consts);		/* might as well */
 		return NULL;
@@ -3448,18 +3548,20 @@ match_orclause_to_indexcol(PlannerInfo *root,
 	 * nothing is likely to complain about that, so we don't bother being more
 	 * accurate.
 	 */
-	saopexpr = make_SAOP_expr(matchOpno, indexExpr, consttype, inputcollid,
-							  inputcollid, consts, haveNonConst);
+	saopexpr = make_SAOP_expr(state.opno, state.indexExpr, state.consttype,
+							  state.inputcollid, state.inputcollid, consts,
+							  haveNonConst);
 	Assert(saopexpr != NULL);
 
 	/*
-	 * Finally, build an IndexClause based on the SAOP node.  It's not lossy.
+	 * Finally, build an IndexClause based on the SAOP node.  It's lossy if
+	 * any arm was an AND clause.
 	 */
 	iclause = makeNode(IndexClause);
 	iclause->rinfo = rinfo;
 	iclause->indexquals = list_make1(make_simple_restrictinfo(root,
 															  (Expr *) saopexpr));
-	iclause->lossy = false;
+	iclause->lossy = lossy;
 	iclause->indexcol = indexcol;
 	iclause->indexcols = NIL;
 	return iclause;

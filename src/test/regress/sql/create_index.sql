@@ -831,6 +831,60 @@ SELECT count(*) FROM tenk1
 SELECT count(*) FROM tenk1
   WHERE hundred = 42 AND (thousand = 42 OR thousand = 41 OR thousand = 99 AND tenthous = 2);
 
+-- An OR whose arms are ANDs (as a row-constructor IN list produces) can use
+-- a lossy SAOP on an index column that every arm constrains; the OR is kept
+-- as a filter.
+CREATE TEMP TABLE rowin_tab AS
+  SELECT g AS a, g % 7 AS b, 0 AS c FROM generate_series(1, 10000) g;
+CREATE UNIQUE INDEX rowin_tab_a_b_c ON rowin_tab (a, b, c);
+VACUUM ANALYZE rowin_tab;
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2));
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2))
+  ORDER BY a;
+-- Mixed plain and AND arms
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR a = 43;
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR a = 43 ORDER BY a;
+-- Generic plan: the SAOP is built from Params; a NULL Param matches nothing
+PREPARE rowin_q(int, int, int, int) AS
+  SELECT * FROM rowin_tab WHERE (a, b) IN (($1, $2), ($3, $4)) ORDER BY a;
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (COSTS OFF) EXECUTE rowin_q(42, 0, 43, 1);
+EXECUTE rowin_q(42, 0, 43, 1);
+EXECUTE rowin_q(NULL, 0, 43, 1);
+RESET plan_cache_mode;
+DEALLOCATE rowin_q;
+-- No transformation when an arm does not constrain the index column, or
+-- the arms use different operators
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR b = 5;
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR (a < 3 AND b = 1);
+-- A bitmap scan keeps the exact BitmapOr, without also ANDing in the SAOP
+-- derived from the same OR
+SET enable_indexscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2));
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2))
+  ORDER BY a;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM tenk1
+  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
+SELECT count(*) FROM tenk1
+  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
+RESET enable_indexscan;
+RESET enable_indexonlyscan;
+DROP TABLE rowin_tab;
+-- A non-selective leading column keeps the BitmapOr of exact arms
+EXPLAIN (COSTS OFF)
+SELECT * FROM tenk1
+  WHERE (thousand, tenthous) IN ((42, 42), (41, 1041), (99, 3099), (99, 4));
+SELECT unique1 FROM tenk1
+  WHERE (thousand, tenthous) IN ((42, 42), (41, 1041), (99, 3099), (99, 4))
+  ORDER BY unique1;
+
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM tenk1, tenk2
   WHERE tenk1.hundred = 42 AND (tenk2.thousand = 42 OR tenk1.thousand = 41 OR tenk2.tenthous = 2) AND

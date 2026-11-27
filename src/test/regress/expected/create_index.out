@@ -2128,17 +2128,13 @@ SELECT count(*) FROM tenk1
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM tenk1
   WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
-                                             QUERY PLAN                                              
------------------------------------------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Aggregate
-   ->  Bitmap Heap Scan on tenk1
-         Recheck Cond: (((thousand = 42) AND ((tenthous = 1) OR (tenthous = 3))) OR (thousand = 41))
-         ->  BitmapOr
-               ->  Bitmap Index Scan on tenk1_thous_tenthous
-                     Index Cond: ((thousand = 42) AND (tenthous = ANY ('{1,3}'::integer[])))
-               ->  Bitmap Index Scan on tenk1_thous_tenthous
-                     Index Cond: (thousand = 41)
-(8 rows)
+   ->  Index Only Scan using tenk1_thous_tenthous on tenk1
+         Index Cond: (thousand = ANY ('{42,41}'::integer[]))
+         Filter: (((thousand = 42) AND ((tenthous = 1) OR (tenthous = 3))) OR (thousand = 41))
+(4 rows)
 
 SELECT count(*) FROM tenk1
   WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
@@ -2201,6 +2197,182 @@ SELECT count(*) FROM tenk1
 -------
     10
 (1 row)
+
+-- An OR whose arms are ANDs (as a row-constructor IN list produces) can use
+-- a lossy SAOP on an index column that every arm constrains; the OR is kept
+-- as a filter.
+CREATE TEMP TABLE rowin_tab AS
+  SELECT g AS a, g % 7 AS b, 0 AS c FROM generate_series(1, 10000) g;
+CREATE UNIQUE INDEX rowin_tab_a_b_c ON rowin_tab (a, b, c);
+VACUUM ANALYZE rowin_tab;
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2));
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
+ Index Only Scan using rowin_tab_a_b_c on rowin_tab
+   Index Cond: (a = ANY ('{42,43,44,44}'::integer[]))
+   Filter: (((a = 42) AND (b = 0)) OR ((a = 43) AND (b = 1)) OR ((a = 44) AND (b = 3)) OR ((a = 44) AND (b = 2)))
+(3 rows)
+
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2))
+  ORDER BY a;
+ a  | b | c 
+----+---+---
+ 42 | 0 | 0
+ 43 | 1 | 0
+ 44 | 2 | 0
+(3 rows)
+
+-- Mixed plain and AND arms
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR a = 43;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Index Only Scan using rowin_tab_a_b_c on rowin_tab
+   Index Cond: (a = ANY ('{42,43}'::integer[]))
+   Filter: (((a = 42) AND (b = 0)) OR (a = 43))
+(3 rows)
+
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR a = 43 ORDER BY a;
+ a  | b | c 
+----+---+---
+ 42 | 0 | 0
+ 43 | 1 | 0
+(2 rows)
+
+-- Generic plan: the SAOP is built from Params; a NULL Param matches nothing
+PREPARE rowin_q(int, int, int, int) AS
+  SELECT * FROM rowin_tab WHERE (a, b) IN (($1, $2), ($3, $4)) ORDER BY a;
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (COSTS OFF) EXECUTE rowin_q(42, 0, 43, 1);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Index Only Scan using rowin_tab_a_b_c on rowin_tab
+   Index Cond: (a = ANY (ARRAY[$1, $3]))
+   Filter: (((a = $1) AND (b = $2)) OR ((a = $3) AND (b = $4)))
+(3 rows)
+
+EXECUTE rowin_q(42, 0, 43, 1);
+ a  | b | c 
+----+---+---
+ 42 | 0 | 0
+ 43 | 1 | 0
+(2 rows)
+
+EXECUTE rowin_q(NULL, 0, 43, 1);
+ a  | b | c 
+----+---+---
+ 43 | 1 | 0
+(1 row)
+
+RESET plan_cache_mode;
+DEALLOCATE rowin_q;
+-- No transformation when an arm does not constrain the index column, or
+-- the arms use different operators
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR b = 5;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Seq Scan on rowin_tab
+   Filter: (((a = 42) AND (b = 0)) OR (b = 5))
+(2 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a = 42 AND b = 0) OR (a < 3 AND b = 1);
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Bitmap Heap Scan on rowin_tab
+   Recheck Cond: (((a = 42) AND (b = 0)) OR ((a < 3) AND (b = 1)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a = 42) AND (b = 0))
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a < 3) AND (b = 1))
+(7 rows)
+
+-- A bitmap scan keeps the exact BitmapOr, without also ANDing in the SAOP
+-- derived from the same OR
+SET enable_indexscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2));
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on rowin_tab
+   Recheck Cond: (((a = 42) AND (b = 0)) OR ((a = 43) AND (b = 1)) OR ((a = 44) AND (b = 3)) OR ((a = 44) AND (b = 2)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a = 42) AND (b = 0))
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a = 43) AND (b = 1))
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a = 44) AND (b = 3))
+         ->  Bitmap Index Scan on rowin_tab_a_b_c
+               Index Cond: ((a = 44) AND (b = 2))
+(11 rows)
+
+SELECT * FROM rowin_tab WHERE (a, b) IN ((42, 0), (43, 1), (44, 3), (44, 2))
+  ORDER BY a;
+ a  | b | c 
+----+---+---
+ 42 | 0 | 0
+ 43 | 1 | 0
+ 44 | 2 | 0
+(3 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM tenk1
+  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on tenk1
+         Recheck Cond: (((thousand = 42) AND ((tenthous = 1) OR (tenthous = 3))) OR (thousand = 41))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on tenk1_thous_tenthous
+                     Index Cond: ((thousand = 42) AND (tenthous = ANY ('{1,3}'::integer[])))
+               ->  Bitmap Index Scan on tenk1_thous_tenthous
+                     Index Cond: (thousand = 41)
+(8 rows)
+
+SELECT count(*) FROM tenk1
+  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3) OR thousand = 41;
+ count 
+-------
+    10
+(1 row)
+
+RESET enable_indexscan;
+RESET enable_indexonlyscan;
+DROP TABLE rowin_tab;
+-- A non-selective leading column keeps the BitmapOr of exact arms
+EXPLAIN (COSTS OFF)
+SELECT * FROM tenk1
+  WHERE (thousand, tenthous) IN ((42, 42), (41, 1041), (99, 3099), (99, 4));
+                                                                                      QUERY PLAN                                                                                       
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on tenk1
+   Recheck Cond: (((thousand = 42) AND (tenthous = 42)) OR ((thousand = 41) AND (tenthous = 1041)) OR ((thousand = 99) AND (tenthous = 3099)) OR ((thousand = 99) AND (tenthous = 4)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on tenk1_thous_tenthous
+               Index Cond: ((thousand = 42) AND (tenthous = 42))
+         ->  Bitmap Index Scan on tenk1_thous_tenthous
+               Index Cond: ((thousand = 41) AND (tenthous = 1041))
+         ->  Bitmap Index Scan on tenk1_thous_tenthous
+               Index Cond: ((thousand = 99) AND (tenthous = 3099))
+         ->  Bitmap Index Scan on tenk1_thous_tenthous
+               Index Cond: ((thousand = 99) AND (tenthous = 4))
+(11 rows)
+
+SELECT unique1 FROM tenk1
+  WHERE (thousand, tenthous) IN ((42, 42), (41, 1041), (99, 3099), (99, 4))
+  ORDER BY unique1;
+ unique1 
+---------
+      42
+    1041
+    3099
+(3 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM tenk1, tenk2
