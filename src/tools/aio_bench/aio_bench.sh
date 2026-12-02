@@ -17,7 +17,9 @@
 # cache are both charged to it), and use a data set several times larger than the budget.  When this process's
 # cgroup v2 memory.stat is readable,
 # each measurement records the peak page-cache-plus-shared-memory ("file", which includes shared_buffers) and the
-# peak of everything else, so equal cache sizes across configs can be checked rather than assumed.
+# peak of everything else, so equal cache sizes across configs can be checked rather than assumed.  When its
+# cpu.stat is readable, each measurement also records the user and system CPU time of everything in the cgroup
+# (the server and pgbench) during the measured period.
 #
 # Workloads (WORKLOADS; NKEYS keys per statement, uniform random):
 #   saop_ios    SELECT count(*) FROM t WHERE id = ANY (ARRAY[k1..kN])   index-only: index pages only
@@ -28,8 +30,18 @@
 #   chain       j1 -> j2 -> j3 nested-loop join, LIMIT 1                three dependent index probes
 #   insert      INSERT INTO ins VALUES (INS_ROWS rows) ON CONFLICT DO NOTHING   two btrees per row
 #   update      UPD_ROWS single-row HOT updates of u (autocommit)       write path: one random dirty page per row
+#   update_xdb  update, half the clients in database aio_bench_x        dirty victims of the other database's u,
+#               (init with INIT_XDB=1: a second u there)                 which the evicting backend has not opened
+#   tpcb        pgbench -b tpcb-like      the built-in scripts, on pgbench's tables (init with INIT_PGBENCH=<scale>,
+#   select      pgbench -b select-only    pgbench -i -s <scale>, in database postgres)
 #
-# Write workloads (WRITE_WORKLOADS, default "update") also append base_write.conf, so checkpoints happen inside
+# Each measurement also records the user and system CPU time of the server alone: the postmaster, the children
+# it has reaped (backends that exited) and the children still running, from /proc.  pgbench is not included.
+# BASE_CONF replaces base.conf (BASE_CONF=/dev/null runs a config on top of the defaults; pg_stat_statements
+# columns are then 0).  FREEZE=1 runs VACUUM FREEZE on every database after each server start, before the
+# warmup, so that no measurement runs into anti-wraparound work started by an earlier one.
+#
+# Write workloads (WRITE_WORKLOADS, default "update update_xdb") also append base_write.conf, so checkpoints happen inside
 # the measured period.  Every measurement records relation writes by process (MB), the background writer's
 # cleaned buffers and LRU-limit stops (maxwritten_clean), completed checkpoints, and the CPU seconds of the
 # background writer and checkpointer.  The checkpointer reports its IO statistics in batches, so use
@@ -39,20 +51,23 @@ KIT=$(cd "$(dirname "$0")" && pwd)
 SOCK=${SOCKDIR:-/tmp}
 export PGHOST=$SOCK PGPORT=${PGPORT:-5499} PGUSER=${PGUSER:-postgres} PGDATABASE=postgres
 WORKLOADS=${WORKLOADS:-"saop_ios saop_heap rowin point point_pipe chain insert"}
-WRITE_WORKLOADS=${WRITE_WORKLOADS:-update}; UPD_ROWS=${UPD_ROWS:-10}
+WRITE_WORKLOADS=${WRITE_WORKLOADS:-"update update_xdb"}; UPD_ROWS=${UPD_ROWS:-10}
 CLIENTS=${CLIENTS:-"1 8 64"}; DURATION=${DURATION:-120}; WARMUP=${WARMUP:-30}; REPEATS=${REPEATS:-3}
 NKEYS=${NKEYS:-50}; INS_ROWS=${INS_ROWS:-12}; MODE=${MODE:-prepared}
+BASE_CONF=${BASE_CONF:-$KIT/base.conf}; FREEZE=${FREEZE:-0}
 
 ts() { date '+%F %T'; }
 die() { echo "FATAL: $*" >&2; exit 1; }
 sql() { psql -X -q -At -v ON_ERROR_STOP=1 "$@"; }
 CG=/sys/fs/cgroup$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup 2>/dev/null || true)
+CGCPU=$CG/cpu.stat; [ -r "$CGCPU" ] || CGCPU=''
 [ -r "$CG/memory.stat" ] && [ -r "$CG/memory.current" ] || CG=''
+cg_cpu() { if [ -n "$CGCPU" ]; then awk '$1 == "user_usec" { u = $2 } $1 == "system_usec" { s = $2 } END { print u + 0, s + 0 }' "$CGCPU"; else echo 0 0; fi; }
 
 server_start() {  # <datadir> <config> [extra.conf]
   grep -qx "include_if_exists = 'aio_bench.conf'" "$1/postgresql.conf" \
     || die "$1/postgresql.conf does not include aio_bench.conf; was it initialized by this kit?"
-  { cat "$KIT/base.conf" "$2" ${3:+"$3"}; echo "port = $PGPORT"; echo "unix_socket_directories = '$SOCK'"; } \
+  { cat "$BASE_CONF" "$2" ${3:+"$3"}; echo "port = $PGPORT"; echo "unix_socket_directories = '$SOCK'"; } \
     > "$1/aio_bench.conf"
   pg_ctl -D "$1" -l "$1/aio_bench_server.log" -w -t 600 start >/dev/null \
     || { tail -20 "$1/aio_bench_server.log" >&2; die "server did not start with $2"; }
@@ -106,6 +121,8 @@ gen_scripts() {  # <dir> <nrows>: one pgbench script and (where useful) one lite
     echo ' ON CONFLICT DO NOTHING;'; } > "$d/insert.sql"
   { for i in $(seq 1 "$UPD_ROWS"); do echo "\\set u$i random(1, :nrows)"; done
     for i in $(seq 1 "$UPD_ROWS"); do echo "UPDATE u SET n = n + 1 WHERE id = :u$i;"; done; } > "$d/update.sql"
+  cp "$d/update.sql" "$d/update_xdb.sql"
+  echo '-- pgbench -b tpcb-like' > "$d/tpcb.sql"; echo '-- pgbench -b select-only' > "$d/select.sql"
 }
 
 # EXPLAIN ANALYZE of the workload's statement with literal keys.  With MODE=prepared, the statement is prepared
@@ -125,25 +142,71 @@ chain_query() {  # <group>
   echo "SELECT 1 FROM j1 JOIN j2 ON j2.id = j1.id JOIN j3 ON j3.k = j2.k AND j3.src = j2.src WHERE j1.grp = $1 LIMIT 1"
 }
 
+server_cpu() {  # <datadir>: "user system" clock ticks of the postmaster, its reaped children and its live children
+  local pm; pm=$(head -1 "$1/postmaster.pid")
+  cat /proc/[0-9]*/stat 2>/dev/null | awk -v pm="$pm" '{ pid = $1; sub(/^.*\) /, ""); split($0, f, " ")
+       if (pid == pm) { u += f[12] + f[14]; s += f[13] + f[15] } else if (f[2] == pm) { u += f[12]; s += f[13] } }
+     END { print u + 0, s + 0 }' 
+}
+
 proc_cpu() {  # <pid>...: utime + stime in clock ticks, one number per pid
   local p; for p; do if [ -r "/proc/$p/stat" ]; then sed 's/.*) //' "/proc/$p/stat" | awk '{print $12 + $13}'; else echo 0; fi
   done | paste -sd' ' -
 }
 
+# pgbench, or for update_xdb two at once, half the clients each in databases postgres and aio_bench_x (the
+# second one's output goes to <output>.x).  Fails if either fails.
+run_pgbench() {  # <scriptdir> <workload> <clients> <seconds> <output> [pgbench options]
+  local d=$1 w=$2 c=$3 t=$4 o=$5 p1 rc=0; shift 5
+  local args=(-n -M "$MODE" -f "$d/$w.sql" -D nrows="$NROWS" -D ngroups="$NGROUPS")
+  case $w in tpcb) args=(-n -M "$MODE" -b tpcb-like) ;; select) args=(-n -M "$MODE" -b select-only) ;; esac
+  rm -f "$o.x"
+  if [ "$w" != update_xdb ]; then
+    pgbench "${args[@]}" -c "$c" -j "$c" -T "$t" "$@" > "$o" 2>&1; return
+  fi
+  pgbench "${args[@]}" -c "$((c / 2))" -j "$((c / 2))" -T "$t" "$@" postgres > "$o" 2>&1 &
+  p1=$!
+  pgbench "${args[@]}" -c "$((c - c / 2))" -j "$((c - c / 2))" -T "$t" "$@" aio_bench_x > "$o.x" 2>&1 || rc=1
+  wait $p1 || rc=1
+  return $rc
+}
+
+# "tps latency_ms xacts" of a run_pgbench output; for update_xdb, summed (latency weighted by xacts) over both
+# outputs.  Prints nothing unless every output has all three.
+pgbench_result() {  # <workload> <output>
+  local f=("$2"); [ "$1" = update_xdb ] && f+=("$2.x")
+  awk '/^tps = / && !(FILENAME in tps) { tps[FILENAME] = $3 }
+       /^latency average = / { lat[FILENAME] = $4 }
+       /^number of transactions actually processed/ { split($0, a, ": "); split(a[2], b, "/"); x[FILENAME] = b[1] }
+       END { for (i = 1; i < ARGC; i++) { f = ARGV[i]; if (!(f in tps) || !(f in lat) || !(f in x)) exit
+               t += tps[f]; l += lat[f] * x[f]; n += x[f] }
+             if (n) printf "%.6f %.3f %d\n", t, l / n, n }' "${f[@]}"
+}
+
+pgbench_fail() {  # <what> <output>: show the end of the output(s) and stop
+  tail -5 "$2" >&2; [ -f "$2.x" ] && tail -5 "$2.x" >&2; die "$1 failed: $(dirname "$2")"
+}
+
 measure() {  # <datadir> <config> <workload> <clients> <repeat> <outdir>
-  local data=$1 conf=$2 w=$3 c=$4 r=$5 out=$6 cname raw vars
+  local data=$1 conf=$2 w=$3 c=$4 r=$5 out=$6 cname raw
   cname=$(basename "$conf" .conf); raw="$out/raw/${cname}_${w}_c${c}_r${r}"; mkdir -p "$raw"
-  vars=(-D nrows="$NROWS" -D ngroups="$NGROUPS")
   local extra=''; case " $WRITE_WORKLOADS " in *" $w "*) extra=$KIT/base_write.conf ;; esac
   if [ -n "${PRE_MEASURE_CMD:-}" ]; then sh -c "$PRE_MEASURE_CMD" || die "PRE_MEASURE_CMD failed"; fi
   server_start "$data" "$conf" "$extra"
+  PGSS=$(sql -c "SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'
+                   AND current_setting('shared_preload_libraries') ~ 'pg_stat_statements'")
+  if [ "$FREEZE" = 1 ]; then
+    sql -c "ALTER DATABASE template0 ALLOW_CONNECTIONS true"; vacuumdb --all --freeze -q
+    sql -c "ALTER DATABASE template0 ALLOW_CONNECTIONS false"
+    echo "$(ts) frozen: $(sql -c "SELECT string_agg(datname || '=' || age(datfrozenxid), ' ' ORDER BY 1) FROM pg_database")"
+  fi
   if [ "$WARMUP" -gt 0 ]; then
-    pgbench -n -M "$MODE" -f "$out/scripts/$w.sql" "${vars[@]}" -c "$c" -j "$c" -T "$WARMUP" > "$raw/warmup.txt" 2>&1 \
-      || { tail -5 "$raw/warmup.txt" >&2; die "pgbench warmup failed: $raw"; }
+    run_pgbench "$out/scripts" "$w" "$c" "$WARMUP" "$raw/warmup.txt" || pgbench_fail "pgbench warmup" "$raw/warmup.txt"
   fi
   sql -c "SELECT pg_stat_reset_shared('io'); SELECT pg_stat_reset_shared('bgwriter');
-          SELECT pg_stat_reset_shared('checkpointer'); SELECT pg_stat_statements_reset();" >/dev/null
-  local wpids cpu0 cpu1   # background writer, checkpointer
+          SELECT pg_stat_reset_shared('checkpointer');" >/dev/null
+  [ "$PGSS" = 1 ] && sql -c "SELECT pg_stat_statements_reset()" >/dev/null
+  local wpids cpu0 cpu1 cg0 cg1   # background writer, checkpointer; cgroup user and system CPU
   wpids=$(sql -c "SELECT string_agg(pid::text, ' ' ORDER BY backend_type) FROM pg_stat_activity
                   WHERE backend_type IN ('background writer', 'checkpointer')")
   cpu0=$(proc_cpu $wpids)
@@ -157,14 +220,16 @@ measure() {  # <datadir> <config> <workload> <clients> <repeat> <outdir>
       done; } > "$raw/memory.txt" 2>/dev/null &
     mpid=$!; SAMPLERS+=" $mpid"
   fi
-  pgbench -n -M "$MODE" -f "$out/scripts/$w.sql" "${vars[@]}" -c "$c" -j "$c" -T "$DURATION" -P 10 -r > "$raw/pgbench.txt" 2>&1 \
-    || { tail -5 "$raw/pgbench.txt" >&2; die "pgbench failed: $raw"; }
-  cpu1=$(proc_cpu $wpids)
+  sleep 1   # warmup backends have exited and been reaped
+  srv0=$(server_cpu "$data"); cg0=$(cg_cpu)
+  run_pgbench "$out/scripts" "$w" "$c" "$DURATION" "$raw/pgbench.txt" -P 10 -r || pgbench_fail pgbench "$raw/pgbench.txt"
+  cpu1=$(proc_cpu $wpids); cg1=$(cg_cpu)
   kill $wpid $mpid 2>/dev/null || true; wait $wpid $mpid 2>/dev/null || true; SAMPLERS=''
-  sleep 1   # exited backends have flushed their IO statistics
+  sleep 1   # exited backends have flushed their IO statistics, and the postmaster has reaped them
+  srv1=$(server_cpu "$data")
   sql -F $'\t' -c "SELECT backend_type, object, context, reads, read_time, writes, write_bytes, extends, hits, evictions
                    FROM pg_stat_io WHERE reads + writes + extends + hits > 0 ORDER BY reads DESC" > "$raw/pg_stat_io.txt"
-  local io pgss wr
+  local io pgss='0	0	0' wr
   wr=$(sql -F $'\t' -c "SELECT (SELECT concat_ws(E'\t',
             round(coalesce(sum(write_bytes) FILTER (WHERE backend_type = 'client backend'), 0) / 1048576),
             round(coalesce(sum(write_bytes) FILTER (WHERE backend_type = 'background writer'), 0) / 1048576),
@@ -175,15 +240,17 @@ measure() {  # <datadir> <config> <workload> <clients> <repeat> <outdir>
          (SELECT num_done FROM pg_stat_checkpointer)")
   wr+=$'\t'$(awk -v a="$cpu0" -v b="$cpu1" -v hz="$(getconf CLK_TCK)" 'BEGIN { split(a, x, " "); split(b, y, " ")
       printf "%.2f\t%.2f", (y[1] - x[1]) / hz, (y[2] - x[2]) / hz }')
+  wr+=$'\t'$(awk -v a="$cg0" -v b="$cg1" 'BEGIN { split(a, x, " "); split(b, y, " ")
+      printf "%.2f\t%.2f", (y[1] - x[1]) / 1e6, (y[2] - x[2]) / 1e6 }')
+  wr+=$'\t'$(awk -v a="$srv0" -v b="$srv1" -v hz="$(getconf CLK_TCK)" 'BEGIN { split(a, x, " "); split(b, y, " ")
+      printf "%.2f\t%.2f", (y[1] - x[1]) / hz, (y[2] - x[2]) / hz }')
   io=$(sql -F $'\t' -c "SELECT coalesce(sum(reads), 0), round(coalesce(sum(read_time), 0)) FROM pg_stat_io WHERE object = 'relation'")
-  pgss=$(sql -F $'\t' -c "SELECT coalesce(sum(calls), 0), coalesce(sum(shared_blks_read), 0), coalesce(sum(shared_blks_hit), 0)
+  [ "$PGSS" = 1 ] && pgss=$(sql -F $'\t' -c "SELECT coalesce(sum(calls), 0), coalesce(sum(shared_blks_read), 0), coalesce(sum(shared_blks_hit), 0)
                          FROM pg_stat_statements WHERE query !~* 'pg_stat|pg_backend_pid'")
   if [ "$r" = 1 ] && [ -f "$out/scripts/$w.explain" ]; then explain "$out/scripts" "$w" > "$raw/explain.txt"; fi
   server_stop "$data"
   local tps lat xacts iow mem='0	0'
-  tps=$(awk '/^tps = /{print $3; exit}' "$raw/pgbench.txt")
-  lat=$(awk '/^latency average = /{print $4}' "$raw/pgbench.txt")
-  xacts=$(awk -F': ' '/^number of transactions actually processed/{print $2}' "$raw/pgbench.txt" | cut -d/ -f1)
+  read -r tps lat xacts < <(pgbench_result "$w" "$raw/pgbench.txt") || true
   iow=$(awk '{n++} /^IO:/{io++} END {printf "%.1f", n ? 100 * io / n : 0}' "$raw/waits.txt")
   [ -s "$raw/memory.txt" ] && mem=$(awk '{for (i = 1; i <= NF; i++) {split($i, kv, "="); v[kv[1]] = kv[2]}
       if (v["file"] > f) f = v["file"]; if (v["current"] - v["file"] > o) o = v["current"] - v["file"]}
@@ -207,8 +274,20 @@ init)
   echo "include_if_exists = 'aio_bench.conf'" >> "$DATA/postgresql.conf"
   server_start "$DATA" "${INIT_CONF:-/dev/null}"
   echo "$(ts) loading scale $SCALE"
-  sql -v scale="$SCALE" -f "$KIT/schema.sql"
+  if [ "${INIT_READ:-1}" = 1 ]; then
+    sql -v scale="$SCALE" -f "$KIT/schema.sql"
+  else   # write workloads only: no read tables, just the row count they need
+    sql -v scale="$SCALE" <<'EOSQL'
+\set rows (:scale * 1000000)
+CREATE TABLE aio_bench_meta (scale int NOT NULL, nrows int8 NOT NULL, ngroups int8 NOT NULL);
+INSERT INTO aio_bench_meta VALUES (:scale, :rows, :rows / 3);
+EOSQL
+  fi
   sql -v scale="$SCALE" -f "$KIT/schema_write.sql"
+  if [ -n "${INIT_PGBENCH:-}" ]; then pgbench -i -q -s "$INIT_PGBENCH" postgres; fi
+  if [ "${INIT_XDB:-0}" = 1 ]; then
+    sql -c "CREATE DATABASE aio_bench_x"; sql -d aio_bench_x -v scale="$SCALE" -f "$KIT/schema_write.sql"
+  fi
   server_stop "$DATA"; echo "$(ts) loaded" ;;
 bench)
   DATA=${2:?datadir}; OUT=${3:?outdir}; shift 3; [ $# -gt 0 ] || die "no config files"
@@ -219,7 +298,10 @@ bench)
   mkdir -p "$OUT/scripts"
   server_start "$DATA" "$1"
   read -r NROWS NGROUPS < <(sql -F ' ' -c "SELECT nrows, ngroups FROM aio_bench_meta")
-  { sql -c "SELECT version()"; echo; uname -a; cat /proc/cmdline 2>/dev/null; echo
+  XDB=$(sql -c "SELECT count(*) FROM pg_database WHERE datname = 'aio_bench_x'")
+  PGBT=$(sql -c "SELECT count(*) FROM pg_class WHERE relname = 'pgbench_accounts'")
+  RDT=$(sql -c "SELECT count(*) FROM pg_class WHERE relname = 't' AND relnamespace = 'public'::regnamespace")
+  { sql -c "SELECT version()"; sql -c "SELECT 'segment_size = ' || current_setting('segment_size')"; echo; uname -a; cat /proc/cmdline 2>/dev/null; echo
     findmnt -no SOURCE,FSTYPE,OPTIONS -T "$DATA" 2>/dev/null; lsblk -o NAME,MODEL,ROTA,SIZE,SCHED 2>/dev/null; echo
     ldd "$(command -v postgres)" 2>/dev/null | grep -E 'uring|numa' || true; nproc; grep MemTotal /proc/meminfo 2>/dev/null
     echo; sql -c "SELECT name || ' = ' || setting FROM pg_settings WHERE source NOT IN ('default', 'override')"
@@ -227,8 +309,17 @@ bench)
   server_stop "$DATA"
   gen_scripts "$OUT/scripts" "$NROWS"
   for w in $WORKLOADS; do [ -f "$OUT/scripts/$w.sql" ] || die "unknown workload $w"; done
+  case " $WORKLOADS " in *" update_xdb "*)   # fail now, not after hours of other measurements
+    for c in $CLIENTS; do [ "$c" -ge 2 ] || die "update_xdb needs at least 2 clients (CLIENTS='$CLIENTS')"; done
+    [ "$XDB" = 1 ] || die "update_xdb needs database aio_bench_x: initialize with INIT_XDB=1" ;;
+  esac
+  for w in $WORKLOADS; do case $w in update|update_xdb|tpcb|select) ;; *)
+    [ "$RDT" = 1 ] || die "workload $w needs the read tables: initialize without INIT_READ=0" ;; esac; done
+  case " $WORKLOADS " in *" tpcb "*|*" select "*)
+    [ "$PGBT" = 1 ] || die "tpcb and select need pgbench's tables: initialize with INIT_PGBENCH=<scale>" ;;
+  esac
   cp "$KIT/base.conf" "$KIT/base_write.conf" "$@" "$OUT/scripts/"
-  printf 'config\tworkload\tclients\trepeat\ttps\tlat_ms\txacts\treads\tread_ms\tcalls\tblks_read\tblks_hit\tio_wait_pct\tmem_file_max_mb\tmem_other_max_mb\twr_client_mb\twr_bgwriter_mb\twr_ckpt_mb\twr_ioworker_mb\tbgw_clean\tbgw_maxwritten\tckpt_done\tbgw_cpu_s\tckpt_cpu_s\n' > "$OUT/results.tsv"
+  printf 'config\tworkload\tclients\trepeat\ttps\tlat_ms\txacts\treads\tread_ms\tcalls\tblks_read\tblks_hit\tio_wait_pct\tmem_file_max_mb\tmem_other_max_mb\twr_client_mb\twr_bgwriter_mb\twr_ckpt_mb\twr_ioworker_mb\tbgw_clean\tbgw_maxwritten\tckpt_done\tbgw_cpu_s\tckpt_cpu_s\tcpu_user_s\tcpu_sys_s\tsrv_user_s\tsrv_sys_s\n' > "$OUT/results.tsv"
   echo "$(ts) bench rows=$NROWS workloads='$WORKLOADS' clients='$CLIENTS' repeats=$REPEATS configs: $*"
   confs=("$@")
   for r in $(seq 1 "$REPEATS"); do for w in $WORKLOADS; do for c in $CLIENTS; do
@@ -279,6 +370,20 @@ summary)   # several outdirs (e.g. one per build) are merged, each config prefix
         "client_mb", "bgw_mb", "ckpt_mb", "iow_mb", "lru_stops", "ckpts", "bgw_cpu", "ckpt_cpu"
       for (i = 1; i <= ng; i++) { g = grp[i]; split(g, gk, SUBSEP)
         printf "%-11s %4s %-24s %9.2f %9.2f %9.2f %9.2f %10d %6d %9.1f %9.1f\n", gk[1], gk[2], gk[3], med(cl[g]), med(bw[g]),
-          med(ck[g]), med(iw[g]), med(mx[g]), med(cd[g]), med(bc[g]), med(cc[g]) } }' "$RES" ;;
+          med(ck[g]), med(iw[g]), med(mx[g]), med(cd[g]), med(bc[g]), med(cc[g]) } }' "$RES"
+  # CPU ms per transaction: the whole cgroup (server and pgbench), and the server alone.  Only rows that recorded it.
+  awk -F'\t' '
+    function med(s,   a, n, i, j, x) { n = split(s, a, " ")
+      for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j >= 1 && a[j] + 0 > x + 0; j--) a[j + 1] = a[j]; a[j + 1] = x }
+      return n % 2 ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2 }
+    NR == 1 || NF < 26 || $25 + $26 + (NF >= 28 ? $27 + $28 : 0) == 0 || !$7 { next }
+    { g = $2 SUBSEP $3 SUBSEP $1; if (!(g in seen)) { seen[g] = 1; grp[++ng] = g }
+      us[g] = us[g] " " 1000 * $25 / $7; sy[g] = sy[g] " " 1000 * $26 / $7
+      su[g] = su[g] " " (NF >= 28 ? 1000 * $27 / $7 : 0); ss[g] = ss[g] " " (NF >= 28 ? 1000 * $28 / $7 : 0) }
+    END { if (!ng) exit
+      printf "\ncpu (median ms per xact; cgroup = server and pgbench, srv = server only)\n%-11s %4s %-24s %9s %9s %9s %9s\n",
+        "workload", "c", "config", "user_ms", "sys_ms", "srv_user", "srv_sys"
+      for (i = 1; i <= ng; i++) { g = grp[i]; split(g, gk, SUBSEP)
+        printf "%-11s %4s %-24s %9.3f %9.3f %9.3f %9.3f\n", gk[1], gk[2], gk[3], med(us[g]), med(sy[g]), med(su[g]), med(ss[g]) } }' "$RES" ;;
 *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 1 ;;
 esac

@@ -46,8 +46,11 @@ PRE_MEASURE_CMD='find /path/to/data -type f -exec sync {} + &&
   median and the coefficient of variation.
 
 Settings (environment): `WORKLOADS`, `CLIENTS` (default `1 8 64`), `DURATION` (120 s), `WARMUP` (30 s),
-`REPEATS` (3), `NKEYS` (50 keys per statement), `INS_ROWS` (12), `UPD_ROWS` (10), `WRITE_WORKLOADS` (`update`),
-`MODE` (`prepared`), `PGPORT` (5499), `SOCKDIR`.
+`REPEATS` (3), `NKEYS` (50 keys per statement), `INS_ROWS` (12), `UPD_ROWS` (10), `WRITE_WORKLOADS` (`update update_xdb`),
+`MODE` (`prepared`), `PGPORT` (5499), `SOCKDIR`.  `FREEZE=1` runs `VACUUM FREEZE` on every database after
+each server start, before the warmup, so that no measurement runs into anti-wraparound vacuums started by an
+earlier one.  `BASE_CONF` replaces `base.conf` (`BASE_CONF=/dev/null` runs a config on top of the server's
+defaults; the `pg_stat_statements` columns are then zero).
 
 ## Workloads
 
@@ -61,11 +64,23 @@ Settings (environment): `WORKLOADS`, `CLIENTS` (default `1 8 64`), `DURATION` (1
 | `chain` | `j1 -> j2 -> j3` nested-loop join, `LIMIT 1` | three dependent index probes |
 | `insert` | `INSERT .. VALUES (12 rows) ON CONFLICT DO NOTHING` | primary key + one secondary btree per row |
 | `update` | 10 autocommit `UPDATE u SET n = n + 1 WHERE id = k_i` | write path: each row dirties one random heap page (HOT, no index) |
+| `update_xdb` | `update`, half the clients in a second database `aio_bench_x` | backends write out dirty victims of the other database's `u`, a relation they have never opened |
+| `tpcb` | `pgbench -b tpcb-like` | pgbench's own tables; initialize with `INIT_PGBENCH=<scale>` |
+| `select` | `pgbench -b select-only` | as `tpcb` |
 
 The write workloads (`WRITE_WORKLOADS`) append `base_write.conf` (`checkpoint_timeout = 60s`) so that
 checkpoints fall inside the measured period; use a `DURATION` of several minutes, because the checkpointer
 reports its IO statistics in batches.  Configs that vary the background writer (`bgwriter_lru_maxpages`,
 `bgwriter_delay`) or `io_max_concurrency` are ordinary config files.
+
+`update_xdb` needs a cluster initialized with `INIT_XDB=1`, which loads a second `u` into database
+`aio_bench_x`.  `INIT_READ=0` loads only the write workloads' tables, for a large `u` without the read tables.  A backend that writes out a victim of a relation it has no relcache entry for opens that
+relation's segment files at every eviction and closes them again at transaction end.  Compare builds on
+`update_xdb`, not `update_xdb` with `update`: the second `u` doubles the data the clients touch.  The effect needs
+client backends to write victims (`client_mb` well above zero in the write-path summary) and shows as system CPU
+per transaction (the `srv_sys` column of the cpu summary).  Its cost grows with the segment
+number, so build with a small segment size (`--with-segsize-blocks=1024`, 8 MB segments; `environment.txt`
+records `segment_size`) to see it on a data set of a few GB.
 
 `point` against `saop_heap` shows what a single statement with N keys gains over N statements;
 `point_pipe` separates round-trip latency from IO latency.
@@ -84,13 +99,43 @@ system and device of the data directory, and the non-default settings.
 Every row also has the write path: relation write MB by client backends, background writer, checkpointer and
 IO workers, the background writer's cleaned buffers and LRU-limit stops (`maxwritten_clean`), checkpoints
 completed, and the CPU seconds of the background writer and checkpointer.  The summary adds a write-path table
-per 1000 transactions for the measurements that wrote anything.  `out/scripts/` keeps
+per 1000 transactions for the measurements that wrote anything.  `srv_user_s` and `srv_sys_s` are the CPU
+time of the server alone (the postmaster, its children that exited and those still running, from `/proc`),
+without pgbench; `cpu_user_s` and `cpu_sys_s` are those of the whole cgroup, when its `cpu.stat` is readable.
+The summary gives both per transaction.  `out/scripts/` keeps
 the generated pgbench scripts and the configuration that was used.
 
 Reads per transaction are what to compare across builds, and across configs with the same `shared_buffers`
 (a buffered read can be a page-cache hit, so with a smaller `shared_buffers` it mostly restates the buffer pool
 size); tps and latency depend on the storage.  For the write path, compare who writes (client MB per 1000 transactions should be near zero when the
 background writer keeps up), `maxwritten_clean`, and writer CPU per transaction.
+
+## Segment opens
+
+Three scripts compare builds that differ in how md.c opens the segment files of a relation.  Each takes the
+`bin` directories of the builds as `name=bindir`, the first being the baseline.
+
+- `md_ab.sh` runs `aio_bench.sh` on one cluster for several builds, in an order rotated by one each repeat
+  (default `update_xdb`, 8 and 64 clients, five repeats, `FREEZE=1`), and summarizes them side by side:
+
+  ```sh
+  ./md_ab.sh init /mnt/tmpfs/w 10 /usr/local/pgsql-master/bin
+  echo 'shared_buffers = 1GB' > /mnt/tmpfs/sb.conf
+  PRE_MEASURE_CMD=true ./md_ab.sh bench /mnt/tmpfs/w /mnt/tmpfs/sb.conf \
+      master=/usr/local/pgsql-master/bin patched=/usr/local/pgsql-patched/bin
+  ./md_ab.sh summary /mnt/tmpfs/w master patched
+  ```
+
+  At scale 10 each `u` table is about 3 GB, about 390 segments with `--with-segsize-blocks=1024` (8 MB
+  segments).  With the default 1 GB segments, use scale 100 (about 31 segments per `u`); `init` also loads the
+  read workloads' tables, so the cluster and its WAL then take about 200 GB.
+- `md_evict_order.sh <workdir> <N> name=bindir ...` measures one transaction that writes out N dirty buffers of
+  a relation whose every page is in its own segment (build with `--with-segsize-blocks=1`), in random and in
+  block order.  It shows what it costs to open many segments of one relation in one transaction, and how
+  that depends on the order in which they are opened.
+- `md_idle_fds.sh <workdir> <bindir> [seconds]` counts the files of another database that a backend keeps
+  open while it sits idle after writing out that database's buffers, and after `DROP TABLE` and `DROP
+  DATABASE` of them.
 
 ## Not covered
 
